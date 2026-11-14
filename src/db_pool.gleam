@@ -55,8 +55,6 @@ pub opaque type Pool(conn, err) {
     queue_interval: Int,
     handle_open: fn() -> Result(conn, PoolError(err)),
     handle_close: fn(conn) -> Result(Nil, PoolError(err)),
-    handle_idle: fn(conn) -> Nil,
-    handle_active: fn(conn) -> Nil,
     error_to_string: Option(fn(err) -> String),
   )
 }
@@ -74,8 +72,6 @@ pub fn new() -> Pool(conn, err) {
     queue_interval: 1000,
     handle_open:,
     handle_close:,
-    handle_idle: fn(_) { Nil },
-    handle_active: fn(_) { Nil },
     error_to_string: None,
   )
 }
@@ -137,30 +133,6 @@ pub fn on_close(
   }
 
   Pool(..pool, handle_close:)
-}
-
-/// Sets the `Pool`'s `on_idle` function. The provided function will be
-/// called on connections when they're checked back in to the pool. If
-/// the connection is immediately passed to a waiting caller, the callback
-/// will not be called. The callback is also called on every connection
-/// at startup.
-@deprecated("Run this work in the caller.")
-pub fn on_idle(
-  pool: Pool(conn, err),
-  handle_idle: fn(conn) -> Nil,
-) -> Pool(conn, err) {
-  Pool(..pool, handle_idle:)
-}
-
-/// Sets the `Pool`'s `on_active` function. The provided function will be
-/// called on connections as they're removed from the pool's list of
-/// idle connections and become active.
-@deprecated("Run this work in the caller.")
-pub fn on_active(
-  pool: Pool(conn, err),
-  handle_active: fn(conn) -> Nil,
-) -> Pool(conn, err) {
-  Pool(..pool, handle_active:)
 }
 
 /// Sets the CoDel queue target in milliseconds. This is the maximum
@@ -476,8 +448,6 @@ fn initialise_pool(
     |> result.map_error(log_error(pool.error_to_string, _))
 
   use conns <- result.map(connections)
-
-  list.each(conns, pool.handle_idle)
 
   let now = time.now(clock)
 
@@ -795,8 +765,6 @@ fn do_checkout(
           Active(conn:, monitor:, deadline_timer:, checkout_time: now, depth: 1)
 
         let active = dict.insert(state.active, caller, activated)
-
-        state.pool.handle_active(conn)
 
         actor.send(client, Ok(conn))
 
@@ -1233,7 +1201,6 @@ fn push_idle(
       State(..state, current_size: state.current_size - 1)
     }
     False -> {
-      state.pool.handle_idle(conn)
       State(..state, idle: [Idle(conn:, since: now), ..state.idle])
     }
   }
@@ -1265,8 +1232,6 @@ fn serve_waiter(
   let active = dict.insert(state.active, waiting.caller, activated)
 
   process.send(waiting.client, Ok(conn))
-
-  state.pool.handle_active(conn)
 
   State(..state, active:)
 }
