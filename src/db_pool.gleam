@@ -2,8 +2,6 @@ import db_pool/internal/codel.{type Codel}
 import db_pool/internal/time
 import gleam/bool
 import gleam/dict.{type Dict}
-import gleam/dynamic/decode
-import gleam/erlang/atom
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
 import gleam/list
@@ -12,9 +10,7 @@ import gleam/order
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
-import gleam/string
 import gleam/time/duration.{type Duration}
-import logging
 
 fn reconnect_min() -> Duration {
   duration.milliseconds(1000)
@@ -44,6 +40,13 @@ pub type PoolError(err) {
   ConnectionUnavailable
 }
 
+pub type Event(err) {
+  OpenFailed(PoolError(err))
+  CloseFailed(PoolError(err))
+  Exiting(process.ExitReason)
+  UnexpectedCheckin
+}
+
 /// A `Pool` configuration. Holds the size of the pool and functions
 /// for opening and closing connections.
 pub opaque type Pool(conn, err) {
@@ -55,7 +58,7 @@ pub opaque type Pool(conn, err) {
     queue_interval: Int,
     handle_open: fn() -> Result(conn, PoolError(err)),
     handle_close: fn(conn) -> Result(Nil, PoolError(err)),
-    error_to_string: Option(fn(err) -> String),
+    handle_event: fn(Event(err)) -> Nil,
   )
 }
 
@@ -72,7 +75,7 @@ pub fn new() -> Pool(conn, err) {
     queue_interval: 1000,
     handle_open:,
     handle_close:,
-    error_to_string: None,
+    handle_event: fn(_) { Nil },
   )
 }
 
@@ -151,15 +154,11 @@ pub fn queue_interval(pool: Pool(conn, err), interval: Int) -> Pool(conn, err) {
   Pool(..pool, queue_interval: int.max(interval, 1))
 }
 
-/// Sets a function used to convert the `Pool`'s `err` type into a `String`
-/// for logging. When set, `ConnectionError`s encountered internally by the
-/// pool (for example during startup) are logged using this function.
-@deprecated("Handle logging in the caller.")
-pub fn error_to_string(
+pub fn on_event(
   pool: Pool(conn, err),
-  to_string: fn(err) -> String,
+  handle_event: fn(Event(err)) -> Nil,
 ) -> Pool(conn, err) {
-  Pool(..pool, error_to_string: Some(to_string))
+  Pool(..pool, handle_event:)
 }
 
 // --- Internal types ---
@@ -445,7 +444,10 @@ fn initialise_pool(
 
   let connections =
     connect(pool, max_idle(pool), [])
-    |> result.map_error(log_error(pool.error_to_string, _))
+    |> result.map_error(fn(err) {
+      pool.handle_event(OpenFailed(err))
+      "(db_pool) Failed to open pool connections"
+    })
 
   use conns <- result.map(connections)
 
@@ -511,7 +513,7 @@ fn connect(
       pool.handle_open()
       |> result.try(fn(conn) { connect(pool, count - 1, [conn, ..opened]) })
       |> result.map_error(fn(err) {
-        list.each(opened, pool.handle_close)
+        list.each(opened, close_conn(pool, _))
 
         err
       })
@@ -589,6 +591,7 @@ fn handle_running(
       |> actor.continue
     }
     PoolExit(exit) -> {
+      state.pool.handle_event(Exiting(exit.reason))
       let mode = exit_reason_to_drain_mode(exit.reason)
 
       begin_shutdown(state, mode)
@@ -599,31 +602,9 @@ fn handle_running(
 
 fn exit_reason_to_drain_mode(reason: process.ExitReason) -> DrainMode(err) {
   case reason {
-    process.Normal -> {
-      logging.log(logging.Info, "Normal Pool Exit")
-
-      DrainExitNormal
-    }
-    process.Killed -> {
-      logging.log(logging.Warning, "Pool Killed")
-
-      DrainExitKilled
-    }
-    process.Abnormal(reason) -> {
-      let decoder = {
-        atom.decoder()
-        |> decode.map(atom.to_string)
-        |> decode.one_of(or: [decode.string])
-      }
-
-      reason
-      |> decode.run(decoder)
-      |> result.map(string.append("Abnormal Pool Exit: ", _))
-      |> result.unwrap(or: "Abnormal Pool Exit")
-      |> logging.log(logging.Warning, _)
-
-      DrainExitAbnormal
-    }
+    process.Normal -> DrainExitNormal
+    process.Killed -> DrainExitKilled
+    process.Abnormal(_) -> DrainExitAbnormal
   }
 }
 
@@ -657,9 +638,10 @@ fn handle_draining(
 ) -> actor.Next(State(conn, err), Message(conn, err)) {
   case msg {
     OpenResult(pid:, result:, ..) -> {
-      result
-      |> result.map(close_conn(state, _))
-      |> result.unwrap(Nil)
+      case result {
+        Ok(conn) -> close_conn(state.pool, conn)
+        Error(err) -> state.pool.handle_event(OpenFailed(err))
+      }
 
       state
       |> drop_opener(pid)
@@ -808,8 +790,7 @@ fn do_checkin(
 
     use <- bool.lazy_guard(when: prev.conn == conn, return:)
 
-    "(db_pool) unexpected connection checked in for the current process"
-    |> logging.log(logging.Warning, _)
+    state.pool.handle_event(UnexpectedCheckin)
 
     state
   })
@@ -970,7 +951,7 @@ fn close_active(
 
   let active_dict = dict.delete(state.active, pid)
 
-  close_conn(state, active.conn)
+  close_conn(state.pool, active.conn)
   let state =
     State(..state, active: active_dict, current_size: state.current_size - 1)
 
@@ -1035,16 +1016,10 @@ fn retry_if_demand(
   state
 }
 
-// Run `on_close` for a connection. A failed close is logged rather than
-// discarded: the connection is already gone from the pool's bookkeeping, so
-// the error is the only signal that a real connection may have leaked.
-fn close_conn(state: State(conn, err), conn: conn) -> Nil {
-  case state.pool.handle_close(conn) {
+fn close_conn(pool: Pool(conn, err), conn: conn) -> Nil {
+  case pool.handle_close(conn) {
     Ok(_) -> Nil
-    Error(err) -> {
-      let _ = log_error(state.pool.error_to_string, err)
-      Nil
-    }
+    Error(err) -> pool.handle_event(CloseFailed(err))
   }
 }
 
@@ -1073,14 +1048,14 @@ fn do_open_result(
       |> codel_dequeue(now, conn)
     })
     |> result.try_recover(fn(pool_error) {
-      let _ = log_error(state.pool.error_to_string, pool_error)
+      state.pool.handle_event(OpenFailed(pool_error))
 
       Ok(retry_if_demand(state, backoff))
     })
   })
   |> result.lazy_unwrap(fn() {
     open_result
-    |> result.map(close_conn(state, _))
+    |> result.map(close_conn(state.pool, _))
     |> result.unwrap(Nil)
 
     state
@@ -1135,7 +1110,7 @@ fn do_close_idle(state: State(conn, err)) -> State(conn, err) {
           == order.Gt
         })
 
-      list.each(expired, fn(idle) { close_conn(state, idle.conn) })
+      list.each(expired, fn(idle) { close_conn(state.pool, idle.conn) })
 
       let _close_timer =
         process.send_after(
@@ -1197,7 +1172,7 @@ fn push_idle(
 ) -> State(conn, err) {
   case list.length(state.idle) >= max_idle(state.pool) {
     True -> {
-      close_conn(state, conn)
+      close_conn(state.pool, conn)
       State(..state, current_size: state.current_size - 1)
     }
     False -> {
@@ -1265,37 +1240,6 @@ fn start_poll(
 
 // --- Helpers ---
 
-// Renders a `PoolError` into the log/InitFailed string, using the optional
-// `error_to_string` to describe the wrapped `ConnectionError` payload.
-fn describe_error(
-  error_to_string: Option(fn(err) -> String),
-  pool_error: PoolError(err),
-) -> String {
-  let err_string = case pool_error {
-    ConnectionError(err) ->
-      case error_to_string {
-        Some(to_string) -> "ConnectionError: " <> to_string(err)
-        None -> "ConnectionError"
-      }
-    ConnectionTimeout -> "ConnectionTimeout"
-    ConnectionUnavailable -> "ConnectionUnavailable"
-  }
-
-  "(db_pool) " <> err_string
-}
-
-// Logs a `PoolError` and returns the rendered message (used as the
-// `InitFailed` reason at startup).
-fn log_error(
-  error_to_string: Option(fn(err) -> String),
-  pool_error: PoolError(err),
-) -> String {
-  let message = describe_error(error_to_string, pool_error)
-  logging.log(logging.Error, message)
-
-  message
-}
-
 fn drop_waiter(waiting: Waiting(conn, PoolError(err))) -> Nil {
   actor.send(waiting.client, Error(ConnectionUnavailable))
 
@@ -1315,7 +1259,7 @@ fn close_each_active(state: State(conn, err)) -> State(conn, err) {
 
     process.demonitor_process(active.monitor)
 
-    close_conn(state, active.conn)
+    close_conn(state.pool, active.conn)
 
     Nil
   })
@@ -1324,7 +1268,7 @@ fn close_each_active(state: State(conn, err)) -> State(conn, err) {
 }
 
 fn close_idle(state: State(conn, err)) -> State(conn, err) {
-  list.each(state.idle, fn(idle) { close_conn(state, idle.conn) })
+  list.each(state.idle, fn(idle) { close_conn(state.pool, idle.conn) })
 
   state
 }
