@@ -3,6 +3,7 @@ import db_pool/internal/time
 import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/reference
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -177,7 +178,7 @@ type Active(conn) {
     conn: conn,
     monitor: process.Monitor,
     deadline_timer: process.Timer,
-    checkout_time: time.Instant,
+    checkout_id: reference.Reference,
     depth: Int,
   )
 }
@@ -284,7 +285,7 @@ pub opaque type Message(conn, err) {
   CheckIn(caller: Pid, conn: conn)
   Discard(caller: Pid, conn: conn)
   Timeout(key: Int, timeout: Duration)
-  DeadlineExpired(caller: Pid, checkout_time: time.Instant)
+  DeadlineExpired(caller: Pid, checkout_id: reference.Reference)
   Poll(last_queue_key: Int)
   PoolExit(process.ExitMessage)
   CallerDown(process.Down)
@@ -558,9 +559,9 @@ fn handle_running(
       let state = do_expire(state, key, timeout)
       actor.continue(state)
     }
-    DeadlineExpired(caller:, checkout_time:) -> {
+    DeadlineExpired(caller:, checkout_id:) -> {
       state
-      |> do_deadline_expired(caller, checkout_time)
+      |> do_deadline_expired(caller, checkout_id)
       |> actor.continue
     }
     CallerDown(down) -> {
@@ -734,17 +735,17 @@ fn do_checkout(
     case state.idle {
       [Idle(conn:, ..), ..rest] -> {
         let monitor = process.monitor(caller)
-        let now = time.now(state.clock)
+        let checkout_id = reference.new()
 
         let deadline_timer =
           process.send_after(
             state.self,
             duration.to_milliseconds(deadline),
-            DeadlineExpired(caller, now),
+            DeadlineExpired(caller, checkout_id),
           )
 
         let activated =
-          Active(conn:, monitor:, deadline_timer:, checkout_time: now, depth: 1)
+          Active(conn:, monitor:, deadline_timer:, checkout_id:, depth: 1)
 
         let active = dict.insert(state.active, caller, activated)
 
@@ -931,11 +932,11 @@ fn do_caller_down(state: State(conn, err), pid: Pid) -> State(conn, err) {
 fn do_deadline_expired(
   state: State(conn, err),
   caller: Pid,
-  checkout_time: time.Instant,
+  checkout_id: reference.Reference,
 ) -> State(conn, err) {
   dict.get(state.active, caller)
   |> result.map(fn(active) {
-    use <- bool.guard(active.checkout_time != checkout_time, return: state)
+    use <- bool.guard(active.checkout_id != checkout_id, return: state)
 
     close_active(state, active, caller)
   })
@@ -1186,13 +1187,13 @@ fn serve_waiter(
   waiting: Waiting(conn, PoolError(err)),
   conn: conn,
 ) -> State(conn, err) {
-  let now = time.now(state.clock)
+  let checkout_id = reference.new()
 
   let deadline_timer =
     process.send_after(
       state.self,
       duration.to_milliseconds(waiting.deadline),
-      DeadlineExpired(waiting.caller, now),
+      DeadlineExpired(waiting.caller, checkout_id),
     )
 
   let activated =
@@ -1200,7 +1201,7 @@ fn serve_waiter(
       conn:,
       monitor: waiting.monitor,
       deadline_timer:,
-      checkout_time: now,
+      checkout_id:,
       depth: 1,
     )
 
