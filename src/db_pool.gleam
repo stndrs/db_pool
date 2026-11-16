@@ -13,18 +13,11 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/time/duration.{type Duration}
 
-fn reconnect_min() -> Duration {
-  duration.milliseconds(1000)
-}
+const reconnect_min_ms = 1000
 
-fn reconnect_max() -> Duration {
-  duration.milliseconds(30_000)
-}
+const reconnect_max_ms = 30_000
 
-// Minimum interval for checking for idle connections.
-fn close_min_interval() -> Duration {
-  duration.milliseconds(1000)
-}
+const close_min_interval_ms = 1000
 
 /// Errors that can occur when interacting with the pool.
 ///
@@ -44,6 +37,7 @@ pub type PoolError(err) {
 pub type Event(err) {
   OpenFailed(PoolError(err))
   CloseFailed(PoolError(err))
+  CloseWorkerFailed(process.ExitReason)
   Exiting(process.ExitReason)
   UnexpectedCheckin
 }
@@ -197,7 +191,6 @@ type Idle(conn) {
   Idle(conn: conn, since: time.Instant)
 }
 
-// How a draining pool should finish once its last in-flight open resolves.
 // `Shutdown` carries the caller to reply to. The exit variants remember the
 // termination reason so the pool stops the same way it would have.
 type DrainMode(err) {
@@ -217,12 +210,10 @@ type State(conn, err) {
     // In-flight opens, keyed by opener pid. `dict.size` is the pool's
     // `pending_opens`.
     openers: Dict(Pid, Opener),
+    closers: Dict(Pid, process.Monitor),
     // The queue of waiting callers and the overload state governing it.
     codel: Codel(Waiting(conn, PoolError(err))),
     clock: time.Clock,
-    // Set to `Some` mode when shutdown/exit has begun but in-flight opens
-    // remain. The pool stays alive to close arriving connections, then
-    // finishes.
     draining: Option(DrainMode(err)),
   )
 }
@@ -293,6 +284,7 @@ pub opaque type Message(conn, err) {
   // call. `pid` identifies the opener so the pool can reconcile it against
   // its `openers` set. `backoff` is the retry delay to use on failure.
   OpenResult(pid: Pid, result: Result(conn, PoolError(err)), backoff: Duration)
+  Closed(pid: Pid, result: Result(Nil, PoolError(err)))
   // Fired by a retry timer after a failed open. Re-checks demand before
   // spawning a fresh opener.
   RetryOpen(backoff: Duration)
@@ -493,6 +485,7 @@ fn initialise_pool(
       idle:,
       active: dict.new(),
       openers: dict.new(),
+      closers: dict.new(),
       codel:,
       clock:,
       draining: None,
@@ -565,10 +558,8 @@ fn handle_running(
       |> actor.continue
     }
     CallerDown(down) -> {
-      let assert process.ProcessDown(pid:, ..) = down
-
       state
-      |> do_caller_down(pid)
+      |> do_down(down)
       |> actor.continue
     }
     Poll(last_queue_key:) -> {
@@ -579,6 +570,11 @@ fn handle_running(
     OpenResult(pid:, result:, backoff:) -> {
       state
       |> do_open_result(pid, result, backoff)
+      |> actor.continue
+    }
+    Closed(pid:, result:) -> {
+      state
+      |> do_closed(pid, result)
       |> actor.continue
     }
     RetryOpen(backoff:) -> {
@@ -609,29 +605,19 @@ fn exit_reason_to_drain_mode(reason: process.ExitReason) -> DrainMode(err) {
   }
 }
 
-// Close everything the pool currently holds and either finish immediately or,
-// if opens are still in flight, enter the draining state so those
-// connections are closed as they arrive rather than leaked.
 fn begin_shutdown(
   state: State(conn, err),
   mode: DrainMode(err),
 ) -> actor.Next(State(conn, err), Message(conn, err)) {
   let state =
-    drain_queue(state)
+    State(..state, draining: Some(mode))
+    |> drain_queue
     |> close_each_active
     |> close_idle
 
-  case dict.size(state.openers) > 0 {
-    True -> {
-      State(..state, draining: Some(mode), idle: [], active: dict.new())
-      |> actor.continue
-    }
-    False -> finish_drain(mode)
-  }
+  finish_or_continue_draining(state, mode)
 }
 
-// Handles messages while draining. Only in-flight opens and the down signals
-// of the opener processes matter.
 fn handle_draining(
   state: State(conn, err),
   mode: DrainMode(err),
@@ -639,20 +625,29 @@ fn handle_draining(
 ) -> actor.Next(State(conn, err), Message(conn, err)) {
   case msg {
     OpenResult(pid:, result:, ..) -> {
-      case result {
-        Ok(conn) -> close_conn(state.pool, conn)
-        Error(err) -> state.pool.handle_event(OpenFailed(err))
+      let state = drop_opener(state, pid)
+      let state = case result {
+        Ok(conn) -> {
+          State(..state, current_size: state.current_size + 1)
+          |> spawn_closer(conn)
+        }
+        Error(err) -> {
+          state.pool.handle_event(OpenFailed(err))
+          state
+        }
       }
 
       state
-      |> drop_opener(pid)
       |> finish_or_continue_draining(mode)
     }
     CallerDown(down) -> {
-      let assert process.ProcessDown(pid:, ..) = down
-
       state
-      |> drop_opener(pid)
+      |> do_down(down)
+      |> finish_or_continue_draining(mode)
+    }
+    Closed(pid:, result:) -> {
+      state
+      |> do_closed(pid, result)
       |> finish_or_continue_draining(mode)
     }
     CheckOut(client:, ..) -> {
@@ -684,7 +679,7 @@ fn finish_or_continue_draining(
   state: State(conn, err),
   mode: DrainMode(err),
 ) -> actor.Next(State(conn, err), Message(conn, err)) {
-  case dict.size(state.openers) > 0 {
+  case dict.size(state.openers) > 0 || dict.size(state.closers) > 0 {
     True -> actor.continue(state)
     False -> finish_drain(mode)
   }
@@ -811,7 +806,6 @@ fn do_discard(
   |> result.map(fn(active) {
     use <- bool.guard(when: active.conn != conn, return: state)
 
-    let _ = process.cancel_timer(active.deadline_timer)
     close_active(state, active, caller)
   })
   |> result.unwrap(state)
@@ -847,7 +841,7 @@ fn do_enqueue(
     // reach `max_size`.
     case at_capacity(state) {
       True -> state
-      False -> spawn_opener(state, reconnect_min())
+      False -> spawn_opener(state, duration.milliseconds(reconnect_min_ms))
     }
   })
   |> result.lazy_unwrap(fn() {
@@ -916,8 +910,6 @@ fn do_caller_down(state: State(conn, err), pid: Pid) -> State(conn, err) {
   |> result.lazy_or(fn() {
     use prev <- result.map(dict.get(state.active, pid))
 
-    let _ = process.cancel_timer(prev.deadline_timer)
-
     close_active(state, prev, pid)
   })
   |> result.unwrap(state)
@@ -948,19 +940,74 @@ fn close_active(
   active: Active(conn),
   pid: Pid,
 ) -> State(conn, err) {
+  let _ = process.cancel_timer(active.deadline_timer)
+
   process.demonitor_process(active.monitor)
 
   let active_dict = dict.delete(state.active, pid)
 
-  close_conn(state.pool, active.conn)
-  let state =
-    State(..state, active: active_dict, current_size: state.current_size - 1)
+  State(..state, active: active_dict)
+  |> spawn_closer(active.conn)
+}
 
-  // Open a replacement only when a waiter needs it and capacity allows. Used
-  // by the demand-driven crash/deadline replacement paths.
-  case queue_has_waiter(state) && !at_capacity(state) {
-    True -> spawn_opener(state, reconnect_min())
-    False -> state
+fn spawn_closer(state: State(conn, err), conn: conn) -> State(conn, err) {
+  let pid =
+    process.spawn_unlinked(fn() {
+      let pid = process.self()
+      let result = state.pool.handle_close(conn)
+
+      process.send(state.self, Closed(pid:, result:))
+    })
+
+  let monitor = process.monitor(pid)
+  let closers = dict.insert(state.closers, pid, monitor)
+
+  State(..state, closers:)
+}
+
+fn do_closed(
+  state: State(conn, err),
+  pid: Pid,
+  close_result: Result(Nil, PoolError(err)),
+) -> State(conn, err) {
+  dict.get(state.closers, pid)
+  |> result.map(fn(monitor) {
+    process.demonitor_process(monitor)
+
+    case close_result {
+      Ok(_) -> Nil
+      Error(err) -> state.pool.handle_event(CloseFailed(err))
+    }
+
+    release_closer(state, pid)
+  })
+  |> result.unwrap(state)
+}
+
+fn release_closer(state: State(conn, err), pid: Pid) -> State(conn, err) {
+  let closers = dict.delete(state.closers, pid)
+
+  let state = State(..state, closers:, current_size: state.current_size - 1)
+
+  case state.draining {
+    None -> do_retry_open(state, duration.milliseconds(reconnect_min_ms))
+    Some(_) -> state
+  }
+}
+
+fn do_down(state: State(conn, err), down: process.Down) -> State(conn, err) {
+  let assert process.ProcessDown(pid:, reason:, ..) = down
+
+  case dict.has_key(state.closers, pid) {
+    True -> {
+      state.pool.handle_event(CloseWorkerFailed(reason))
+      release_closer(state, pid)
+    }
+    False ->
+      case state.draining {
+        None -> do_caller_down(state, pid)
+        Some(_) -> drop_opener(state, pid)
+      }
   }
 }
 
@@ -1056,10 +1103,11 @@ fn do_open_result(
   })
   |> result.lazy_unwrap(fn() {
     open_result
-    |> result.map(close_conn(state.pool, _))
-    |> result.unwrap(Nil)
-
-    state
+    |> result.map(fn(conn) {
+      State(..state, current_size: state.current_size + 1)
+      |> spawn_closer(conn)
+    })
+    |> result.unwrap(state)
   })
 }
 
@@ -1078,7 +1126,8 @@ fn do_retry_open(
 fn schedule_retry(state: State(conn, err), backoff: Duration) -> Nil {
   let half_ms = duration.to_milliseconds(time.halve(backoff))
   let delay = half_ms + int.random(half_ms + 1)
-  let next_backoff = time.min(time.double(backoff), reconnect_max())
+  let next_backoff =
+    time.min(time.double(backoff), duration.milliseconds(reconnect_max_ms))
 
   let _timer = process.send_after(state.self, delay, RetryOpen(next_backoff))
 
@@ -1091,13 +1140,12 @@ fn schedule_retry(state: State(conn, err), backoff: Duration) -> Nil {
 // the timer can never fire too aggressively. `max_idle_time` is non-negative
 // here because the public `max_idle_time` setter clamps it to at least 1.
 fn close_interval(max_idle_time: Duration) -> Duration {
-  time.max(time.halve(max_idle_time), close_min_interval())
+  time.max(
+    time.halve(max_idle_time),
+    duration.milliseconds(close_min_interval_ms),
+  )
 }
 
-/// Fired by the close timer. Closes every idle connection that has been idle
-/// longer than `max_idle_time`, decrementing `current_size` for each, then
-/// re-arms the timer. Closed connections are not replaced. The pool regrows
-/// on demand.
 fn do_close_idle(state: State(conn, err)) -> State(conn, err) {
   case state.pool.max_idle_time {
     None -> state
@@ -1105,13 +1153,19 @@ fn do_close_idle(state: State(conn, err)) -> State(conn, err) {
       let now = time.now(state.clock)
       let max_idle = duration.milliseconds(ms)
 
-      let #(expired, live) =
-        list.partition(state.idle, fn(idle) {
-          duration.compare(time.since(from: idle.since, to: now), max_idle)
+      let #(expired, idle) =
+        state.idle
+        |> list.partition(fn(idle) {
+          time.since(from: idle.since, to: now)
+          |> duration.compare(max_idle)
           == order.Gt
         })
 
-      list.each(expired, fn(idle) { close_conn(state.pool, idle.conn) })
+      let state =
+        expired
+        |> list.fold(State(..state, idle:), fn(state, idle) {
+          spawn_closer(state, idle.conn)
+        })
 
       let _close_timer =
         process.send_after(
@@ -1120,11 +1174,7 @@ fn do_close_idle(state: State(conn, err)) -> State(conn, err) {
           CloseIdle,
         )
 
-      State(
-        ..state,
-        idle: live,
-        current_size: state.current_size - list.length(expired),
-      )
+      state
     }
   }
 }
@@ -1163,19 +1213,13 @@ fn codel_dequeue(
   }
 }
 
-// Return a connection to the idle set, stamping it with the current time,
-// or close it when the set is already at `max_idle_connections`. Closing
-// shrinks `current_size`; the connection is not replaced.
 fn push_idle(
   state: State(conn, err),
   now: time.Instant,
   conn: conn,
 ) -> State(conn, err) {
   case list.length(state.idle) >= max_idle(state.pool) {
-    True -> {
-      close_conn(state.pool, conn)
-      State(..state, current_size: state.current_size - 1)
-    }
+    True -> spawn_closer(state, conn)
     False -> {
       State(..state, idle: [Idle(conn:, since: now), ..state.idle])
     }
@@ -1255,21 +1299,19 @@ fn drain_queue(state: State(conn, err)) -> State(conn, err) {
 }
 
 fn close_each_active(state: State(conn, err)) -> State(conn, err) {
-  dict.each(state.active, fn(_pid, active) {
+  state.active
+  |> dict.fold(State(..state, active: dict.new()), fn(state, _pid, active) {
     let _ = process.cancel_timer(active.deadline_timer)
 
     process.demonitor_process(active.monitor)
 
-    close_conn(state.pool, active.conn)
-
-    Nil
+    spawn_closer(state, active.conn)
   })
-
-  state
 }
 
 fn close_idle(state: State(conn, err)) -> State(conn, err) {
-  list.each(state.idle, fn(idle) { close_conn(state.pool, idle.conn) })
-
-  state
+  state.idle
+  |> list.fold(State(..state, idle: []), fn(state, idle) {
+    spawn_closer(state, idle.conn)
+  })
 }
