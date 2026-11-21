@@ -2,9 +2,8 @@ import db_pool/internal/codel.{type Codel}
 import db_pool/internal/time
 import gleam/bool
 import gleam/dict.{type Dict}
-import gleam/dynamic/decode
-import gleam/erlang/atom
 import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/reference
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -12,22 +11,17 @@ import gleam/order
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
-import gleam/string
 import gleam/time/duration.{type Duration}
-import logging
 
-fn reconnect_min() -> Duration {
-  duration.milliseconds(1000)
-}
+const reconnect_min_ms = 1000
 
-fn reconnect_max() -> Duration {
-  duration.milliseconds(30_000)
-}
+const reconnect_max_ms = 30_000
 
-// Minimum interval for checking for idle connections.
-fn close_min_interval() -> Duration {
-  duration.milliseconds(1000)
-}
+const close_min_interval_ms = 1000
+
+const exit_drain_timeout_ms = 5000
+
+const supervisor_shutdown_buffer_ms = 1000
 
 /// Errors that can occur when interacting with the pool.
 ///
@@ -44,6 +38,15 @@ pub type PoolError(err) {
   ConnectionUnavailable
 }
 
+pub type Event(err) {
+  OpenFailed(PoolError(err))
+  CloseFailed(PoolError(err))
+  CloseWorkerFailed(process.ExitReason)
+  DrainTimedOut(unconfirmed_closes: Int)
+  Exiting(process.ExitReason)
+  UnexpectedCheckin
+}
+
 /// A `Pool` configuration. Holds the size of the pool and functions
 /// for opening and closing connections.
 pub opaque type Pool(conn, err) {
@@ -55,9 +58,7 @@ pub opaque type Pool(conn, err) {
     queue_interval: Int,
     handle_open: fn() -> Result(conn, PoolError(err)),
     handle_close: fn(conn) -> Result(Nil, PoolError(err)),
-    handle_idle: fn(conn) -> Nil,
-    handle_active: fn(conn) -> Nil,
-    error_to_string: Option(fn(err) -> String),
+    handle_event: fn(Event(err)) -> Nil,
   )
 }
 
@@ -74,14 +75,16 @@ pub fn new() -> Pool(conn, err) {
     queue_interval: 1000,
     handle_open:,
     handle_close:,
-    handle_idle: fn(_) { Nil },
-    handle_active: fn(_) { Nil },
-    error_to_string: None,
+    handle_event: fn(_) { Nil },
   )
 }
 
-/// Sets the size of the pool. At startup the pool will create `size`
-/// number of connections.
+/// Sets the pool's capacity. Connections being opened or closed occupy
+/// capacity alongside idle and checked-out connections. A closing connection
+/// releases its slot when its worker reports or exits.
+///
+/// At startup the pool opens `size` connections unless `max_idle_connections`
+/// configures a smaller initial idle set.
 pub fn size(pool: Pool(conn, err), size: Int) -> Pool(conn, err) {
   // A pool must have at least one connection to be able to serve callers.
   Pool(..pool, size: int.max(size, 1))
@@ -93,8 +96,8 @@ pub fn size(pool: Pool(conn, err), size: Int) -> Pool(conn, err) {
 /// connections are eagerly opened.
 ///
 /// If more connections than `max_idle_connections` are needed, extra
-/// connections are opened, limited by `size`. Any idle connections beyond
-/// `max_idle_connections` are closed after sitting idle for `max_idle_time`.
+/// connections are opened, limited by `size`. Returning a connection closes
+/// it if the idle set is already at `max_idle_connections`.
 ///
 /// If this value is not set, the pool keeps `size` connections open.
 pub fn max_idle_connections(
@@ -104,9 +107,12 @@ pub fn max_idle_connections(
   Pool(..pool, max_idle_connections: Some(int.max(num, 0)))
 }
 
-/// Sets the maximum time in milliseconds a connection may sit idle before
-/// the pool closes it. Closed connections are not replaced unless pool demand
-/// requires more to be opened.
+/// Sets the idle time limit in milliseconds. The pool sweeps idle connections
+/// every `max(max_idle_time / 2, 1000)` milliseconds and starts closing those
+/// beyond the limit. Limits below two seconds use a one-second sweep.
+/// Scheduling and callback execution can delay close completion.
+///
+/// Closed connections are replaced only when pool demand requires them.
 ///
 /// Defaults to disabled, and has a lower limit of 1 millisecond. If passed
 /// 0 or negative, a value of 1 millisecond will be used.
@@ -114,8 +120,11 @@ pub fn max_idle_time(pool: Pool(conn, err), ms: Int) -> Pool(conn, err) {
   Pool(..pool, max_idle_time: Some(int.max(ms, 1)))
 }
 
-/// Sets the `Pool`'s `on_open` function. The provided function will be
-/// called at startup to create connections.
+/// Sets the function used to open connections. Initial connections are opened
+/// sequentially inside the pool process. Runtime opens run in temporary,
+/// unlinked worker processes that exit after their results are accepted.
+/// Callbacks must arrange resource ownership that survives the worker's exit.
+/// A successful result the pool never accepts is closed if the pool exits.
 pub fn on_open(
   pool: Pool(conn, err),
   handle_open: fn() -> Result(conn, err),
@@ -125,9 +134,14 @@ pub fn on_open(
   Pool(..pool, handle_open:)
 }
 
-/// Sets the `Pool`'s `on_close` function. The provided function will be
-/// called when a connection is discarded, its owner dies, its lease expires,
-/// or the pool shuts down or exits.
+/// Sets the `Pool`'s `on_close` function. The provided function is called when
+/// a connection is discarded or exceeds an idle limit, when its owner dies or
+/// its lease expires, or when the pool shuts down or exits.
+///
+/// Runtime closes run in monitored, unlinked workers. Each connection retains
+/// its capacity slot until its worker reports or exits; a callback error or
+/// worker crash does not confirm that the resource was closed. Startup failure
+/// cleanup and cleanup of an unaccepted late open run in their current process.
 pub fn on_close(
   pool: Pool(conn, err),
   handle_close: fn(conn) -> Result(Nil, err),
@@ -137,30 +151,6 @@ pub fn on_close(
   }
 
   Pool(..pool, handle_close:)
-}
-
-/// Sets the `Pool`'s `on_idle` function. The provided function will be
-/// called on connections when they're checked back in to the pool. If
-/// the connection is immediately passed to a waiting caller, the callback
-/// will not be called. The callback is also called on every connection
-/// at startup.
-@deprecated("Run this work in the caller.")
-pub fn on_idle(
-  pool: Pool(conn, err),
-  handle_idle: fn(conn) -> Nil,
-) -> Pool(conn, err) {
-  Pool(..pool, handle_idle:)
-}
-
-/// Sets the `Pool`'s `on_active` function. The provided function will be
-/// called on connections as they're removed from the pool's list of
-/// idle connections and become active.
-@deprecated("Run this work in the caller.")
-pub fn on_active(
-  pool: Pool(conn, err),
-  handle_active: fn(conn) -> Nil,
-) -> Pool(conn, err) {
-  Pool(..pool, handle_active:)
 }
 
 /// Sets the CoDel queue target in milliseconds. This is the maximum
@@ -179,15 +169,11 @@ pub fn queue_interval(pool: Pool(conn, err), interval: Int) -> Pool(conn, err) {
   Pool(..pool, queue_interval: int.max(interval, 1))
 }
 
-/// Sets a function used to convert the `Pool`'s `err` type into a `String`
-/// for logging. When set, `ConnectionError`s encountered internally by the
-/// pool (for example during startup) are logged using this function.
-@deprecated("Handle logging in the caller.")
-pub fn error_to_string(
+pub fn on_event(
   pool: Pool(conn, err),
-  to_string: fn(err) -> String,
+  handle_event: fn(Event(err)) -> Nil,
 ) -> Pool(conn, err) {
-  Pool(..pool, error_to_string: Some(to_string))
+  Pool(..pool, handle_event:)
 }
 
 // --- Internal types ---
@@ -206,7 +192,7 @@ type Active(conn) {
     conn: conn,
     monitor: process.Monitor,
     deadline_timer: process.Timer,
-    checkout_time: time.Instant,
+    checkout_id: reference.Reference,
     depth: Int,
   )
 }
@@ -225,7 +211,6 @@ type Idle(conn) {
   Idle(conn: conn, since: time.Instant)
 }
 
-// How a draining pool should finish once its last in-flight open resolves.
 // `Shutdown` carries the caller to reply to. The exit variants remember the
 // termination reason so the pool stops the same way it would have.
 type DrainMode(err) {
@@ -245,12 +230,10 @@ type State(conn, err) {
     // In-flight opens, keyed by opener pid. `dict.size` is the pool's
     // `pending_opens`.
     openers: Dict(Pid, Opener),
+    closers: Dict(Pid, process.Monitor),
     // The queue of waiting callers and the overload state governing it.
     codel: Codel(Waiting(conn, PoolError(err))),
     clock: time.Clock,
-    // Set to `Some` mode when shutdown/exit has begun but in-flight opens
-    // remain. The pool stays alive to close arriving connections, then
-    // finishes.
     draining: Option(DrainMode(err)),
   )
 }
@@ -270,6 +253,9 @@ fn max_idle(pool: Pool(conn, err)) -> Int {
 ///
 /// The `timeout` parameter is the maximum time in milliseconds allowed
 /// for the actor to initialise (open all connections).
+/// Initial open failure returns
+/// `InitFailed("(db_pool) Failed to open pool connections")` and reports the
+/// original typed error through `OpenFailed`.
 ///
 /// The pool actor traps exits so it can perform cleanup when its
 /// parent or linked processes terminate.
@@ -289,17 +275,19 @@ pub fn start(
 /// Creates a `supervision.ChildSpecification` so the pool can be
 /// added to an application's supervision tree.
 ///
-/// The `timeout` parameter is used for both the actor initialisation
-/// timeout and the supervisor's shutdown timeout. The restart strategy
-/// is set to `Transient`, meaning the pool is restarted only if it terminates
-/// abnormally.
+/// `timeout` limits initialization. The supervisor's shutdown allowance is
+/// `max(timeout, 6000)` milliseconds, giving the pool its five-second exit
+/// drain plus one second of grace. The restart strategy is `Transient`.
 pub fn supervised(
   pool: Pool(conn, err),
   name: process.Name(Message(conn, err)),
   timeout: Int,
 ) -> supervision.ChildSpecification(Subject(Message(conn, err))) {
   supervision.worker(fn() { start(pool, name, timeout) })
-  |> supervision.timeout(timeout)
+  |> supervision.timeout(int.max(
+    timeout,
+    exit_drain_timeout_ms + supervisor_shutdown_buffer_ms,
+  ))
   |> supervision.restart(supervision.Transient)
 }
 
@@ -313,21 +301,28 @@ pub opaque type Message(conn, err) {
   CheckIn(caller: Pid, conn: conn)
   Discard(caller: Pid, conn: conn)
   Timeout(key: Int, timeout: Duration)
-  DeadlineExpired(caller: Pid, checkout_time: time.Instant)
+  DeadlineExpired(caller: Pid, checkout_id: reference.Reference)
   Poll(last_queue_key: Int)
   PoolExit(process.ExitMessage)
   CallerDown(process.Down)
   // Delivered by an opener process with the outcome of a `handle_open`
   // call. `pid` identifies the opener so the pool can reconcile it against
   // its `openers` set. `backoff` is the retry delay to use on failure.
-  OpenResult(pid: Pid, result: Result(conn, PoolError(err)), backoff: Duration)
+  OpenResult(
+    pid: Pid,
+    result: Result(conn, PoolError(err)),
+    backoff: Duration,
+    accepted: Subject(Nil),
+  )
+  Closed(pid: Pid, result: Result(Nil, PoolError(err)))
   // Fired by a retry timer after a failed open. Re-checks demand before
   // spawning a fresh opener.
   RetryOpen(backoff: Duration)
   // Fired by the periodic close timer when `max_idle_time` is set; closes
   // connections that have been idle past the limit.
   CloseIdle
-  Shutdown(client: Subject(Result(Nil, PoolError(err))))
+  Shutdown(client: Subject(Result(Nil, PoolError(err))), timeout: Int)
+  DrainDeadline
 }
 
 // Extra time in ms added to the pool-side timeout when making a
@@ -348,8 +343,9 @@ const client_timeout_buffer_ms = 5000
 ///
 /// The `deadline` parameter sets the maximum time in milliseconds that
 /// the connection may be held. If the caller has not checked in by then,
-/// the pool forcibly closes the connection, replaces it, and the caller
-/// is left holding a now-closed connection.
+/// the pool removes the lease and starts closing the connection. The caller
+/// must stop using it. Closing is asynchronous; a replacement is opened only
+/// when demand and available capacity permit.
 ///
 /// Re-entrant: calling `checkout` again from the same process returns
 /// the already checked-out connection. The original deadline is
@@ -432,21 +428,31 @@ pub fn with_connection(
   })
 }
 
-/// Shuts down the pool gracefully within `timeout` milliseconds.
+/// Starts shutdown and waits for workers for up to `timeout` milliseconds.
 ///
 /// All waiting callers in the queue are drained and sent a
 /// `ConnectionUnavailable` error. Active (checked-out) connections
-/// are closed, their deadline timers cancelled, and their monitors
-/// removed. Idle connections are then closed via the configured
-/// `on_close` callback.
+/// have their deadline timers and monitors removed. Active and idle
+/// connections are closed by unlinked workers. The pool waits for outstanding
+/// opens and closes, closing successful opens that arrive during draining.
+/// New checkout and shutdown requests are rejected while draining.
+///
+/// If workers remain at the deadline, the pool stops waiting. `DrainTimedOut`
+/// reports the number of closes still unconfirmed; outstanding opens alone do
+/// not emit it. `Ok(Nil)` means shutdown finished, not that every connection
+/// closed successfully. Existing workers may continue after the pool exits.
+/// Negative timeouts are treated as zero.
 ///
 /// Panics if the pool actor is unreachable or does not respond
-/// within the timeout.
+/// within the timeout plus a 5000ms response buffer. Exit-triggered cleanup
+/// uses a five-second drain timeout.
 pub fn shutdown(
   pool: Subject(Message(conn, err)),
   timeout: Int,
 ) -> Result(Nil, PoolError(err)) {
-  process.call(pool, timeout + client_timeout_buffer_ms, Shutdown)
+  let timeout = int.max(timeout, 0)
+
+  process.call(pool, timeout + client_timeout_buffer_ms, Shutdown(_, timeout))
 }
 
 // --- Actor initialisation ---
@@ -465,19 +471,24 @@ fn initialise_pool(
 ) {
   process.trap_exits(True)
 
+  let public_subject = self
+  let self = process.new_subject()
+
   let selector =
     process.new_selector()
     |> process.select(self)
+    |> process.select(public_subject)
     |> process.select_trapped_exits(PoolExit)
     |> process.select_monitors(CallerDown)
 
   let connections =
     connect(pool, max_idle(pool), [])
-    |> result.map_error(log_error(pool.error_to_string, _))
+    |> result.map_error(fn(err) {
+      pool.handle_event(OpenFailed(err))
+      "(db_pool) Failed to open pool connections"
+    })
 
   use conns <- result.map(connections)
-
-  list.each(conns, pool.handle_idle)
 
   let now = time.now(clock)
 
@@ -520,6 +531,7 @@ fn initialise_pool(
       idle:,
       active: dict.new(),
       openers: dict.new(),
+      closers: dict.new(),
       codel:,
       clock:,
       draining: None,
@@ -527,7 +539,7 @@ fn initialise_pool(
 
   actor.initialised(state)
   |> actor.selecting(selector)
-  |> actor.returning(self)
+  |> actor.returning(public_subject)
 }
 
 fn connect(
@@ -537,15 +549,15 @@ fn connect(
 ) -> Result(List(conn), PoolError(err)) {
   case count {
     0 -> Ok(opened)
-    _ -> {
-      pool.handle_open()
-      |> result.try(fn(conn) { connect(pool, count - 1, [conn, ..opened]) })
-      |> result.map_error(fn(err) {
-        list.each(opened, pool.handle_close)
+    _ ->
+      case pool.handle_open() {
+        Ok(conn) -> connect(pool, count - 1, [conn, ..opened])
+        Error(err) -> {
+          list.each(opened, close_conn(pool, _))
 
-        err
-      })
-    }
+          Error(err)
+        }
+      }
   }
 }
 
@@ -586,16 +598,14 @@ fn handle_running(
       let state = do_expire(state, key, timeout)
       actor.continue(state)
     }
-    DeadlineExpired(caller:, checkout_time:) -> {
+    DeadlineExpired(caller:, checkout_id:) -> {
       state
-      |> do_deadline_expired(caller, checkout_time)
+      |> do_deadline_expired(caller, checkout_id)
       |> actor.continue
     }
     CallerDown(down) -> {
-      let assert process.ProcessDown(pid:, ..) = down
-
       state
-      |> do_caller_down(pid)
+      |> do_down(down)
       |> actor.continue
     }
     Poll(last_queue_key:) -> {
@@ -603,9 +613,16 @@ fn handle_running(
       |> do_poll(last_queue_key)
       |> actor.continue
     }
-    OpenResult(pid:, result:, backoff:) -> {
+    OpenResult(pid:, result:, backoff:, accepted:) -> {
+      process.send(accepted, Nil)
+
       state
       |> do_open_result(pid, result, backoff)
+      |> actor.continue
+    }
+    Closed(pid:, result:) -> {
+      state
+      |> do_closed(pid, result)
       |> actor.continue
     }
     RetryOpen(backoff:) -> {
@@ -619,96 +636,98 @@ fn handle_running(
       |> actor.continue
     }
     PoolExit(exit) -> {
+      state.pool.handle_event(Exiting(exit.reason))
       let mode = exit_reason_to_drain_mode(exit.reason)
 
-      begin_shutdown(state, mode)
+      begin_shutdown(state, mode, exit_drain_timeout_ms)
     }
-    Shutdown(client:) -> begin_shutdown(state, DrainShutdown(client))
+    Shutdown(client:, timeout:) -> {
+      begin_shutdown(state, DrainShutdown(client), timeout)
+    }
+    DrainDeadline -> actor.continue(state)
   }
 }
 
 fn exit_reason_to_drain_mode(reason: process.ExitReason) -> DrainMode(err) {
   case reason {
-    process.Normal -> {
-      logging.log(logging.Info, "Normal Pool Exit")
-
-      DrainExitNormal
-    }
-    process.Killed -> {
-      logging.log(logging.Warning, "Pool Killed")
-
-      DrainExitKilled
-    }
-    process.Abnormal(reason) -> {
-      let decoder = {
-        atom.decoder()
-        |> decode.map(atom.to_string)
-        |> decode.one_of(or: [decode.string])
-      }
-
-      reason
-      |> decode.run(decoder)
-      |> result.map(string.append("Abnormal Pool Exit: ", _))
-      |> result.unwrap(or: "Abnormal Pool Exit")
-      |> logging.log(logging.Warning, _)
-
-      DrainExitAbnormal
-    }
+    process.Normal -> DrainExitNormal
+    process.Killed -> DrainExitKilled
+    process.Abnormal(_) -> DrainExitAbnormal
   }
 }
 
-// Close everything the pool currently holds and either finish immediately or,
-// if opens are still in flight, enter the draining state so those
-// connections are closed as they arrive rather than leaked.
 fn begin_shutdown(
   state: State(conn, err),
   mode: DrainMode(err),
+  timeout: Int,
 ) -> actor.Next(State(conn, err), Message(conn, err)) {
   let state =
-    drain_queue(state)
+    State(..state, draining: Some(mode))
+    |> drain_queue
     |> close_each_active
     |> close_idle
 
-  case dict.size(state.openers) > 0 {
+  case dict.size(state.openers) > 0 || dict.size(state.closers) > 0 {
     True -> {
-      State(..state, draining: Some(mode), idle: [], active: dict.new())
-      |> actor.continue
+      let _ = process.send_after(state.self, timeout, DrainDeadline)
+      actor.continue(state)
     }
     False -> finish_drain(mode)
   }
 }
 
-// Handles messages while draining. Only in-flight opens and the down signals
-// of the opener processes matter.
 fn handle_draining(
   state: State(conn, err),
   mode: DrainMode(err),
   msg: Message(conn, err),
 ) -> actor.Next(State(conn, err), Message(conn, err)) {
   case msg {
-    OpenResult(pid:, result:, ..) -> {
-      result
-      |> result.map(close_conn(state, _))
-      |> result.unwrap(Nil)
+    OpenResult(pid:, result:, accepted:, ..) -> {
+      process.send(accepted, Nil)
+
+      let state = drop_opener(state, pid)
+
+      let state = case result {
+        Ok(conn) -> {
+          State(..state, current_size: state.current_size + 1)
+          |> spawn_closer(conn)
+        }
+        Error(err) -> {
+          state.pool.handle_event(OpenFailed(err))
+          state
+        }
+      }
 
       state
-      |> drop_opener(pid)
       |> finish_or_continue_draining(mode)
     }
     CallerDown(down) -> {
-      let assert process.ProcessDown(pid:, ..) = down
-
       state
-      |> drop_opener(pid)
+      |> do_down(down)
+      |> finish_or_continue_draining(mode)
+    }
+    Closed(pid:, result:) -> {
+      state
+      |> do_closed(pid, result)
       |> finish_or_continue_draining(mode)
     }
     CheckOut(client:, ..) -> {
       actor.send(client, Error(ConnectionUnavailable))
       actor.continue(state)
     }
-    Shutdown(client:) -> {
+    Shutdown(client:, ..) -> {
       actor.send(client, Error(ConnectionUnavailable))
       actor.continue(state)
+    }
+    DrainDeadline -> {
+      let unconfirmed_closes = dict.size(state.closers)
+
+      case unconfirmed_closes > 0 {
+        True -> state.pool.handle_event(DrainTimedOut(unconfirmed_closes))
+        False -> Nil
+      }
+
+      finish_drain(mode)
     }
     // Checkin, Poll, Timeout, DeadlineExpired, RetryOpen, CloseIdle, PoolExit
     // do nothing while draining.
@@ -731,7 +750,7 @@ fn finish_or_continue_draining(
   state: State(conn, err),
   mode: DrainMode(err),
 ) -> actor.Next(State(conn, err), Message(conn, err)) {
-  case dict.size(state.openers) > 0 {
+  case dict.size(state.openers) > 0 || dict.size(state.closers) > 0 {
     True -> actor.continue(state)
     False -> finish_drain(mode)
   }
@@ -782,21 +801,19 @@ fn do_checkout(
     case state.idle {
       [Idle(conn:, ..), ..rest] -> {
         let monitor = process.monitor(caller)
-        let now = time.now(state.clock)
+        let checkout_id = reference.new()
 
         let deadline_timer =
           process.send_after(
             state.self,
             duration.to_milliseconds(deadline),
-            DeadlineExpired(caller, now),
+            DeadlineExpired(caller, checkout_id),
           )
 
         let activated =
-          Active(conn:, monitor:, deadline_timer:, checkout_time: now, depth: 1)
+          Active(conn:, monitor:, deadline_timer:, checkout_id:, depth: 1)
 
         let active = dict.insert(state.active, caller, activated)
-
-        state.pool.handle_active(conn)
 
         actor.send(client, Ok(conn))
 
@@ -840,8 +857,7 @@ fn do_checkin(
 
     use <- bool.lazy_guard(when: prev.conn == conn, return:)
 
-    "(db_pool) unexpected connection checked in for the current process"
-    |> logging.log(logging.Warning, _)
+    state.pool.handle_event(UnexpectedCheckin)
 
     state
   })
@@ -861,7 +877,6 @@ fn do_discard(
   |> result.map(fn(active) {
     use <- bool.guard(when: active.conn != conn, return: state)
 
-    let _ = process.cancel_timer(active.deadline_timer)
     close_active(state, active, caller)
   })
   |> result.unwrap(state)
@@ -897,7 +912,7 @@ fn do_enqueue(
     // reach `max_size`.
     case at_capacity(state) {
       True -> state
-      False -> spawn_opener(state, reconnect_min())
+      False -> spawn_opener(state, duration.milliseconds(reconnect_min_ms))
     }
   })
   |> result.lazy_unwrap(fn() {
@@ -966,8 +981,6 @@ fn do_caller_down(state: State(conn, err), pid: Pid) -> State(conn, err) {
   |> result.lazy_or(fn() {
     use prev <- result.map(dict.get(state.active, pid))
 
-    let _ = process.cancel_timer(prev.deadline_timer)
-
     close_active(state, prev, pid)
   })
   |> result.unwrap(state)
@@ -982,11 +995,11 @@ fn do_caller_down(state: State(conn, err), pid: Pid) -> State(conn, err) {
 fn do_deadline_expired(
   state: State(conn, err),
   caller: Pid,
-  checkout_time: time.Instant,
+  checkout_id: reference.Reference,
 ) -> State(conn, err) {
   dict.get(state.active, caller)
   |> result.map(fn(active) {
-    use <- bool.guard(active.checkout_time != checkout_time, return: state)
+    use <- bool.guard(active.checkout_id != checkout_id, return: state)
 
     close_active(state, active, caller)
   })
@@ -998,19 +1011,74 @@ fn close_active(
   active: Active(conn),
   pid: Pid,
 ) -> State(conn, err) {
+  let _ = process.cancel_timer(active.deadline_timer)
+
   process.demonitor_process(active.monitor)
 
   let active_dict = dict.delete(state.active, pid)
 
-  close_conn(state, active.conn)
-  let state =
-    State(..state, active: active_dict, current_size: state.current_size - 1)
+  State(..state, active: active_dict)
+  |> spawn_closer(active.conn)
+}
 
-  // Open a replacement only when a waiter needs it and capacity allows. Used
-  // by the demand-driven crash/deadline replacement paths.
-  case queue_has_waiter(state) && !at_capacity(state) {
-    True -> spawn_opener(state, reconnect_min())
-    False -> state
+fn spawn_closer(state: State(conn, err), conn: conn) -> State(conn, err) {
+  let pid =
+    process.spawn_unlinked(fn() {
+      let pid = process.self()
+      let result = state.pool.handle_close(conn)
+
+      process.send(state.self, Closed(pid:, result:))
+    })
+
+  let monitor = process.monitor(pid)
+  let closers = dict.insert(state.closers, pid, monitor)
+
+  State(..state, closers:)
+}
+
+fn do_closed(
+  state: State(conn, err),
+  pid: Pid,
+  close_result: Result(Nil, PoolError(err)),
+) -> State(conn, err) {
+  dict.get(state.closers, pid)
+  |> result.map(fn(monitor) {
+    process.demonitor_process(monitor)
+
+    case close_result {
+      Ok(_) -> Nil
+      Error(err) -> state.pool.handle_event(CloseFailed(err))
+    }
+
+    release_closer(state, pid)
+  })
+  |> result.unwrap(state)
+}
+
+fn release_closer(state: State(conn, err), pid: Pid) -> State(conn, err) {
+  let closers = dict.delete(state.closers, pid)
+
+  let state = State(..state, closers:, current_size: state.current_size - 1)
+
+  case state.draining {
+    None -> do_retry_open(state, duration.milliseconds(reconnect_min_ms))
+    Some(_) -> state
+  }
+}
+
+fn do_down(state: State(conn, err), down: process.Down) -> State(conn, err) {
+  let assert process.ProcessDown(pid:, reason:, ..) = down
+
+  case dict.has_key(state.closers, pid) {
+    True -> {
+      state.pool.handle_event(CloseWorkerFailed(reason))
+      release_closer(state, pid)
+    }
+    False ->
+      case state.draining {
+        None -> do_caller_down(state, pid)
+        Some(_) -> drop_opener(state, pid)
+      }
   }
 }
 
@@ -1036,14 +1104,31 @@ fn spawn_opener(
   backoff: Duration,
 ) -> State(conn, err) {
   let self = state.self
-  let handle_open = state.pool.handle_open
+  let pool_pid = process.self()
 
   let pid =
     process.spawn_unlinked(fn() {
       let unlinked = process.self()
-      let result = handle_open()
+      let monitor = process.monitor(pool_pid)
+      let accepted = process.new_subject()
+      let result = state.pool.handle_open()
 
-      process.send(self, OpenResult(pid: unlinked, result:, backoff:))
+      let opened = OpenResult(pid: unlinked, result:, backoff:, accepted:)
+
+      process.send(self, opened)
+
+      let accepted =
+        process.new_selector()
+        |> process.select_map(accepted, fn(_) { True })
+        |> process.select_specific_monitor(monitor, fn(_) { False })
+        |> process.selector_receive_forever
+
+      process.demonitor_process(monitor)
+
+      case accepted, result {
+        False, Ok(conn) -> close_conn(state.pool, conn)
+        _, _ -> Nil
+      }
     })
 
   let monitor = process.monitor(pid)
@@ -1067,16 +1152,10 @@ fn retry_if_demand(
   state
 }
 
-// Run `on_close` for a connection. A failed close is logged rather than
-// discarded: the connection is already gone from the pool's bookkeeping, so
-// the error is the only signal that a real connection may have leaked.
-fn close_conn(state: State(conn, err), conn: conn) -> Nil {
-  case state.pool.handle_close(conn) {
+fn close_conn(pool: Pool(conn, err), conn: conn) -> Nil {
+  case pool.handle_close(conn) {
     Ok(_) -> Nil
-    Error(err) -> {
-      let _ = log_error(state.pool.error_to_string, err)
-      Nil
-    }
+    Error(err) -> pool.handle_event(CloseFailed(err))
   }
 }
 
@@ -1105,17 +1184,18 @@ fn do_open_result(
       |> codel_dequeue(now, conn)
     })
     |> result.try_recover(fn(pool_error) {
-      let _ = log_error(state.pool.error_to_string, pool_error)
+      state.pool.handle_event(OpenFailed(pool_error))
 
       Ok(retry_if_demand(state, backoff))
     })
   })
   |> result.lazy_unwrap(fn() {
     open_result
-    |> result.map(close_conn(state, _))
-    |> result.unwrap(Nil)
-
-    state
+    |> result.map(fn(conn) {
+      State(..state, current_size: state.current_size + 1)
+      |> spawn_closer(conn)
+    })
+    |> result.unwrap(state)
   })
 }
 
@@ -1134,7 +1214,8 @@ fn do_retry_open(
 fn schedule_retry(state: State(conn, err), backoff: Duration) -> Nil {
   let half_ms = duration.to_milliseconds(time.halve(backoff))
   let delay = half_ms + int.random(half_ms + 1)
-  let next_backoff = time.min(time.double(backoff), reconnect_max())
+  let next_backoff =
+    time.min(time.double(backoff), duration.milliseconds(reconnect_max_ms))
 
   let _timer = process.send_after(state.self, delay, RetryOpen(next_backoff))
 
@@ -1147,13 +1228,12 @@ fn schedule_retry(state: State(conn, err), backoff: Duration) -> Nil {
 // the timer can never fire too aggressively. `max_idle_time` is non-negative
 // here because the public `max_idle_time` setter clamps it to at least 1.
 fn close_interval(max_idle_time: Duration) -> Duration {
-  time.max(time.halve(max_idle_time), close_min_interval())
+  time.max(
+    time.halve(max_idle_time),
+    duration.milliseconds(close_min_interval_ms),
+  )
 }
 
-/// Fired by the close timer. Closes every idle connection that has been idle
-/// longer than `max_idle_time`, decrementing `current_size` for each, then
-/// re-arms the timer. Closed connections are not replaced. The pool regrows
-/// on demand.
 fn do_close_idle(state: State(conn, err)) -> State(conn, err) {
   case state.pool.max_idle_time {
     None -> state
@@ -1161,13 +1241,19 @@ fn do_close_idle(state: State(conn, err)) -> State(conn, err) {
       let now = time.now(state.clock)
       let max_idle = duration.milliseconds(ms)
 
-      let #(expired, live) =
-        list.partition(state.idle, fn(idle) {
-          duration.compare(time.since(from: idle.since, to: now), max_idle)
+      let #(expired, idle) =
+        state.idle
+        |> list.partition(fn(idle) {
+          time.since(from: idle.since, to: now)
+          |> duration.compare(max_idle)
           == order.Gt
         })
 
-      list.each(expired, fn(idle) { close_conn(state, idle.conn) })
+      let state =
+        expired
+        |> list.fold(State(..state, idle:), fn(state, idle) {
+          spawn_closer(state, idle.conn)
+        })
 
       let _close_timer =
         process.send_after(
@@ -1176,11 +1262,7 @@ fn do_close_idle(state: State(conn, err)) -> State(conn, err) {
           CloseIdle,
         )
 
-      State(
-        ..state,
-        idle: live,
-        current_size: state.current_size - list.length(expired),
-      )
+      state
     }
   }
 }
@@ -1219,21 +1301,14 @@ fn codel_dequeue(
   }
 }
 
-// Return a connection to the idle set, stamping it with the current time,
-// or close it when the set is already at `max_idle_connections`. Closing
-// shrinks `current_size`; the connection is not replaced.
 fn push_idle(
   state: State(conn, err),
   now: time.Instant,
   conn: conn,
 ) -> State(conn, err) {
   case list.length(state.idle) >= max_idle(state.pool) {
-    True -> {
-      close_conn(state, conn)
-      State(..state, current_size: state.current_size - 1)
-    }
+    True -> spawn_closer(state, conn)
     False -> {
-      state.pool.handle_idle(conn)
       State(..state, idle: [Idle(conn:, since: now), ..state.idle])
     }
   }
@@ -1244,13 +1319,13 @@ fn serve_waiter(
   waiting: Waiting(conn, PoolError(err)),
   conn: conn,
 ) -> State(conn, err) {
-  let now = time.now(state.clock)
+  let checkout_id = reference.new()
 
   let deadline_timer =
     process.send_after(
       state.self,
       duration.to_milliseconds(waiting.deadline),
-      DeadlineExpired(waiting.caller, now),
+      DeadlineExpired(waiting.caller, checkout_id),
     )
 
   let activated =
@@ -1258,15 +1333,13 @@ fn serve_waiter(
       conn:,
       monitor: waiting.monitor,
       deadline_timer:,
-      checkout_time: now,
+      checkout_id:,
       depth: 1,
     )
 
   let active = dict.insert(state.active, waiting.caller, activated)
 
   process.send(waiting.client, Ok(conn))
-
-  state.pool.handle_active(conn)
 
   State(..state, active:)
 }
@@ -1300,37 +1373,6 @@ fn start_poll(
 
 // --- Helpers ---
 
-// Renders a `PoolError` into the log/InitFailed string, using the optional
-// `error_to_string` to describe the wrapped `ConnectionError` payload.
-fn describe_error(
-  error_to_string: Option(fn(err) -> String),
-  pool_error: PoolError(err),
-) -> String {
-  let err_string = case pool_error {
-    ConnectionError(err) ->
-      case error_to_string {
-        Some(to_string) -> "ConnectionError: " <> to_string(err)
-        None -> "ConnectionError"
-      }
-    ConnectionTimeout -> "ConnectionTimeout"
-    ConnectionUnavailable -> "ConnectionUnavailable"
-  }
-
-  "(db_pool) " <> err_string
-}
-
-// Logs a `PoolError` and returns the rendered message (used as the
-// `InitFailed` reason at startup).
-fn log_error(
-  error_to_string: Option(fn(err) -> String),
-  pool_error: PoolError(err),
-) -> String {
-  let message = describe_error(error_to_string, pool_error)
-  logging.log(logging.Error, message)
-
-  message
-}
-
 fn drop_waiter(waiting: Waiting(conn, PoolError(err))) -> Nil {
   actor.send(waiting.client, Error(ConnectionUnavailable))
 
@@ -1345,21 +1387,19 @@ fn drain_queue(state: State(conn, err)) -> State(conn, err) {
 }
 
 fn close_each_active(state: State(conn, err)) -> State(conn, err) {
-  dict.each(state.active, fn(_pid, active) {
+  state.active
+  |> dict.fold(State(..state, active: dict.new()), fn(state, _pid, active) {
     let _ = process.cancel_timer(active.deadline_timer)
 
     process.demonitor_process(active.monitor)
 
-    close_conn(state, active.conn)
-
-    Nil
+    spawn_closer(state, active.conn)
   })
-
-  state
 }
 
 fn close_idle(state: State(conn, err)) -> State(conn, err) {
-  list.each(state.idle, fn(idle) { close_conn(state, idle.conn) })
-
-  state
+  state.idle
+  |> list.fold(State(..state, idle: []), fn(state, idle) {
+    spawn_closer(state, idle.conn)
+  })
 }
