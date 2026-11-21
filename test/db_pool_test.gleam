@@ -2321,3 +2321,268 @@ pub fn pool_exit_waits_for_close_worker_test() {
 
   assert receive_exit(monitor) == process.Normal
 }
+
+type OpenStarted {
+  OpenStarted(
+    conn: reference.Reference,
+    pid: process.Pid,
+    release: process.Subject(Nil),
+  )
+}
+
+fn gated_open(
+  opening: process.Subject(OpenStarted),
+) -> Result(reference.Reference, Nil) {
+  let conn = reference.new()
+  let release = process.new_subject()
+  process.send(opening, OpenStarted(conn:, pid: process.self(), release:))
+  let assert Ok(Nil) = process.receive(release, 3000)
+  Ok(conn)
+}
+
+fn receive_open(opening: process.Subject(OpenStarted)) -> OpenStarted {
+  let assert Ok(open) = process.receive(opening, 1000)
+  open
+}
+
+fn kill_pool(pid: process.Pid) {
+  let monitor = process.monitor(pid)
+  process.unlink(pid)
+  process.kill(pid)
+  assert receive_exit(monitor) == process.Killed
+}
+
+pub fn open_finishing_after_pool_death_is_closed_test() {
+  let opening = process.new_subject()
+  let closed = process.new_subject()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.max_idle_connections(0)
+    |> db_pool.on_open(fn() { gated_open(opening) })
+    |> db_pool.on_close(fn(conn) {
+      process.send(closed, conn)
+      Ok(Nil)
+    })
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+  assert db_pool.checkout(started.data, 20, 30_000)
+    == Error(db_pool.ConnectionTimeout)
+  let open = receive_open(opening)
+  let monitor = process.monitor(open.pid)
+
+  kill_pool(started.pid)
+  process.send(open.release, Nil)
+
+  assert process.receive(closed, 1000) == Ok(open.conn)
+  assert receive_exit(monitor) == process.Normal
+  assert process.receive(closed, 0) == Error(Nil)
+}
+
+pub fn late_open_cleanup_reports_close_error_test() {
+  let opening = process.new_subject()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.max_idle_connections(0)
+    |> db_pool.on_open(fn() { gated_open(opening) })
+    |> db_pool.on_close(fn(_) { Error(Nil) })
+  let #(pool, events) = collect_events(pool)
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+  assert db_pool.checkout(started.data, 20, 30_000)
+    == Error(db_pool.ConnectionTimeout)
+  let open = receive_open(opening)
+  let monitor = process.monitor(open.pid)
+
+  kill_pool(started.pid)
+  process.send(open.release, Nil)
+
+  assert receive_event(events)
+    == db_pool.CloseFailed(db_pool.ConnectionError(Nil))
+  assert receive_exit(monitor) == process.Normal
+  assert process.receive(events, 0) == Error(Nil)
+}
+
+pub fn failed_open_after_pool_death_does_not_close_test() {
+  let opening = process.new_subject()
+  let closed = atomic.new()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.max_idle_connections(0)
+    |> db_pool.on_open(fn() {
+      let assert Ok(_) = gated_open(opening)
+      Error(Nil)
+    })
+    |> db_pool.on_close(fn(_) {
+      atomic.add(closed, 1)
+      Ok(Nil)
+    })
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+  assert db_pool.checkout(started.data, 20, 30_000)
+    == Error(db_pool.ConnectionTimeout)
+  let open = receive_open(opening)
+  let monitor = process.monitor(open.pid)
+
+  kill_pool(started.pid)
+  process.send(open.release, Nil)
+
+  assert receive_exit(monitor) == process.Normal
+  assert atomic.get(closed) == 0
+}
+
+pub fn open_is_closed_when_pool_dies_before_acceptance_test() {
+  let opening = process.new_subject()
+  let opened = atomic.new()
+  let closed = process.new_subject()
+  let blocked = process.new_subject()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(2)
+    |> db_pool.max_idle_connections(1)
+    |> db_pool.on_open(fn() {
+      case atomic.add_get(opened, 1) {
+        1 -> Ok(reference.new())
+        _ -> gated_open(opening)
+      }
+    })
+    |> db_pool.on_close(fn(conn) {
+      process.send(closed, conn)
+      Ok(Nil)
+    })
+    |> db_pool.on_event(fn(event) {
+      case event {
+        db_pool.UnexpectedCheckin -> {
+          let release = process.new_subject()
+          process.send(blocked, release)
+          let assert Ok(Nil) = process.receive(release, 3000)
+          Nil
+        }
+        _ -> Nil
+      }
+    })
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+  let pool = started.data
+  let assert Ok(_) = db_pool.checkout(pool, 200, 30_000)
+  let waiting = process.new_subject()
+  process.spawn(fn() {
+    process.send(waiting, db_pool.checkout(pool, 20, 30_000))
+  })
+  let open = receive_open(opening)
+  let monitor = process.monitor(open.pid)
+  assert process.receive(waiting, 1000) == Ok(Error(db_pool.ConnectionTimeout))
+
+  db_pool.checkin(pool, reference.new())
+  let assert Ok(_) = process.receive(blocked, 1000)
+  process.send(open.release, Nil)
+  assert process.receive(closed, 20) == Error(Nil)
+  assert process.is_alive(open.pid)
+
+  kill_pool(started.pid)
+
+  assert process.receive(closed, 1000) == Ok(open.conn)
+  assert receive_exit(monitor) == process.Normal
+  assert process.receive(closed, 0) == Error(Nil)
+}
+
+fn accepted_open_is_not_closed_twice(draining: Bool) {
+  let opening = process.new_subject()
+  let closing = process.new_subject()
+  let closed = process.new_subject()
+  let closes = atomic.new()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.max_idle_connections(0)
+    |> db_pool.on_open(fn() { gated_open(opening) })
+    |> db_pool.on_close(fn(conn) {
+      atomic.add(closes, 1)
+      let result = gated_close(closing, conn)
+      process.send(closed, conn)
+      result
+    })
+  let #(pool, events) = collect_events(pool)
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+  assert db_pool.checkout(started.data, 20, 30_000)
+    == Error(db_pool.ConnectionTimeout)
+  let open = receive_open(opening)
+  let monitor = process.monitor(open.pid)
+
+  case draining {
+    True -> {
+      process.send_exit(started.pid)
+      assert receive_event(events) == db_pool.Exiting(process.Normal)
+      assert db_pool.checkout(started.data, 200, 30_000)
+        == Error(db_pool.ConnectionUnavailable)
+    }
+    False -> Nil
+  }
+
+  process.send(open.release, Nil)
+  let close = receive_close(closing)
+  assert close.conn == open.conn
+
+  kill_pool(started.pid)
+
+  assert receive_exit(monitor) == process.Normal
+  assert atomic.get(closes) == 1
+  process.send(close.release, Nil)
+  assert process.receive(closed, 1000) == Ok(open.conn)
+  assert process.receive(closing, 0) == Error(Nil)
+}
+
+pub fn accepted_open_is_not_closed_twice_after_pool_death_test() {
+  accepted_open_is_not_closed_twice(False)
+}
+
+pub fn draining_open_is_not_closed_twice_after_pool_death_test() {
+  accepted_open_is_not_closed_twice(True)
+}
+
+pub fn late_open_is_not_delivered_to_restarted_pool_test() {
+  let opening = process.new_subject()
+  let old_closed = process.new_subject()
+  let new_closed = process.new_subject()
+  let name = process.new_name("db_pool_test")
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.max_idle_connections(0)
+    |> db_pool.on_open(fn() { gated_open(opening) })
+    |> db_pool.on_close(fn(conn) {
+      process.send(old_closed, conn)
+      Ok(Nil)
+    })
+  let assert Ok(started) = db_pool.start(pool, name, 200)
+  assert db_pool.checkout(started.data, 20, 30_000)
+    == Error(db_pool.ConnectionTimeout)
+  let open = receive_open(opening)
+  let monitor = process.monitor(open.pid)
+
+  kill_pool(started.pid)
+
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.on_open(fn() { Ok(reference.new()) })
+    |> db_pool.on_close(fn(conn) {
+      process.send(new_closed, conn)
+      Ok(Nil)
+    })
+  let assert Ok(restarted) = db_pool.start(pool, name, 200)
+  process.send(open.release, Nil)
+
+  assert process.receive(old_closed, 1000) == Ok(open.conn)
+  assert receive_exit(monitor) == process.Normal
+
+  let assert Ok(current) = db_pool.checkout(restarted.data, 200, 30_000)
+  assert current != open.conn
+  assert db_pool.shutdown(restarted.data, 200) == Ok(Nil)
+  assert process.receive(new_closed, 1000) == Ok(current)
+  assert process.receive(new_closed, 0) == Error(Nil)
+  assert process.receive(old_closed, 0) == Error(Nil)
+}

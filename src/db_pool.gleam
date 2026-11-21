@@ -283,7 +283,12 @@ pub opaque type Message(conn, err) {
   // Delivered by an opener process with the outcome of a `handle_open`
   // call. `pid` identifies the opener so the pool can reconcile it against
   // its `openers` set. `backoff` is the retry delay to use on failure.
-  OpenResult(pid: Pid, result: Result(conn, PoolError(err)), backoff: Duration)
+  OpenResult(
+    pid: Pid,
+    result: Result(conn, PoolError(err)),
+    backoff: Duration,
+    accepted: Subject(Nil),
+  )
   Closed(pid: Pid, result: Result(Nil, PoolError(err)))
   // Fired by a retry timer after a failed open. Re-checks demand before
   // spawning a fresh opener.
@@ -429,9 +434,13 @@ fn initialise_pool(
 ) {
   process.trap_exits(True)
 
+  let public_subject = self
+  let self = process.new_subject()
+
   let selector =
     process.new_selector()
     |> process.select(self)
+    |> process.select(public_subject)
     |> process.select_trapped_exits(PoolExit)
     |> process.select_monitors(CallerDown)
 
@@ -493,7 +502,7 @@ fn initialise_pool(
 
   actor.initialised(state)
   |> actor.selecting(selector)
-  |> actor.returning(self)
+  |> actor.returning(public_subject)
 }
 
 fn connect(
@@ -567,7 +576,9 @@ fn handle_running(
       |> do_poll(last_queue_key)
       |> actor.continue
     }
-    OpenResult(pid:, result:, backoff:) -> {
+    OpenResult(pid:, result:, backoff:, accepted:) -> {
+      process.send(accepted, Nil)
+
       state
       |> do_open_result(pid, result, backoff)
       |> actor.continue
@@ -624,8 +635,11 @@ fn handle_draining(
   msg: Message(conn, err),
 ) -> actor.Next(State(conn, err), Message(conn, err)) {
   case msg {
-    OpenResult(pid:, result:, ..) -> {
+    OpenResult(pid:, result:, accepted:, ..) -> {
+      process.send(accepted, Nil)
+
       let state = drop_opener(state, pid)
+
       let state = case result {
         Ok(conn) -> {
           State(..state, current_size: state.current_size + 1)
@@ -1033,14 +1047,31 @@ fn spawn_opener(
   backoff: Duration,
 ) -> State(conn, err) {
   let self = state.self
-  let handle_open = state.pool.handle_open
+  let pool_pid = process.self()
 
   let pid =
     process.spawn_unlinked(fn() {
       let unlinked = process.self()
-      let result = handle_open()
+      let monitor = process.monitor(pool_pid)
+      let accepted = process.new_subject()
+      let result = state.pool.handle_open()
 
-      process.send(self, OpenResult(pid: unlinked, result:, backoff:))
+      let opened = OpenResult(pid: unlinked, result:, backoff:, accepted:)
+
+      process.send(self, opened)
+
+      let accepted =
+        process.new_selector()
+        |> process.select_map(accepted, fn(_) { True })
+        |> process.select_specific_monitor(monitor, fn(_) { False })
+        |> process.selector_receive_forever
+
+      process.demonitor_process(monitor)
+
+      case accepted, result {
+        False, Ok(conn) -> close_conn(state.pool, conn)
+        _, _ -> Nil
+      }
     })
 
   let monitor = process.monitor(pid)
