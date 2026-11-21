@@ -32,6 +32,8 @@
 
 ### Fixes and internal changes
 
+- Startup failure closes each previously opened connection once, including
+  when several opens succeeded before the failure.
 - Openers monitor the pool and wait for acknowledgement. Successful opens that
   the pool never accepts are closed if the pool exits. Internal messages target
   the original pool process so late workers cannot send results to a restarted

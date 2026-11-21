@@ -549,15 +549,15 @@ fn connect(
 ) -> Result(List(conn), PoolError(err)) {
   case count {
     0 -> Ok(opened)
-    _ -> {
-      pool.handle_open()
-      |> result.try(fn(conn) { connect(pool, count - 1, [conn, ..opened]) })
-      |> result.map_error(fn(err) {
-        list.each(opened, close_conn(pool, _))
+    _ ->
+      case pool.handle_open() {
+        Ok(conn) -> connect(pool, count - 1, [conn, ..opened])
+        Error(err) -> {
+          list.each(opened, close_conn(pool, _))
 
-        err
-      })
-    }
+          Error(err)
+        }
+      }
   }
 }
 

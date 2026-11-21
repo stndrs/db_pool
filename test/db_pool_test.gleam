@@ -61,27 +61,29 @@ pub fn default_open_failure_reports_event_test() {
 
 pub fn partial_startup_failure_closes_opened_connections_test() {
   let opened = atomic.new()
-  let closed = atomic.new()
+  let closed = process.new_subject()
 
   let pool =
     db_pool.new()
     |> db_pool.size(3)
     |> db_pool.on_open(fn() {
       case atomic.add_get(opened, 1) {
-        1 -> Ok(reference.new())
-        _ -> Error(Nil)
+        3 -> Error(Nil)
+        conn -> Ok(conn)
       }
     })
-    |> db_pool.on_close(fn(_) {
-      atomic.add(closed, 1)
+    |> db_pool.on_close(fn(conn) {
+      process.send(closed, conn)
       Ok(Nil)
     })
 
   let name = process.new_name("db_pool_test")
   let assert Error(actor.InitFailed(_)) = db_pool.start(pool, name, 200)
 
-  // The connection opened before the failure is closed, not leaked.
-  assert atomic.get(closed) == 1
+  let assert Ok(first) = process.receive(closed, 0)
+  let assert Ok(second) = process.receive(closed, 0)
+  assert list.sort([first, second], int.compare) == [1, 2]
+  assert process.receive(closed, 0) == Error(Nil)
 }
 
 pub fn partial_startup_failure_reports_close_error_test() {
