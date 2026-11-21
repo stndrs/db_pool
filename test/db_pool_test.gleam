@@ -7,6 +7,7 @@ import gleam/int
 import gleam/list
 import gleam/otp/actor
 import gleam/otp/static_supervisor
+import gleam/otp/supervision
 import gleeunit
 import global_value
 import rasa/atomic
@@ -2585,4 +2586,256 @@ pub fn late_open_is_not_delivered_to_restarted_pool_test() {
   assert process.receive(new_closed, 1000) == Ok(current)
   assert process.receive(new_closed, 0) == Error(Nil)
   assert process.receive(old_closed, 0) == Error(Nil)
+}
+
+pub fn shutdown_abandons_blocked_closes_test() {
+  let closing = process.new_subject()
+  let closed = process.new_subject()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(2)
+    |> db_pool.on_open(fn() { Ok(reference.new()) })
+    |> db_pool.on_close(fn(conn) {
+      let result = gated_close(closing, conn)
+      process.send(closed, conn)
+      result
+    })
+  let #(pool, events) = collect_events(pool)
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+  let monitor = process.monitor(started.pid)
+  let finished = process.new_subject()
+  process.spawn(fn() {
+    process.send(finished, db_pool.shutdown(started.data, 200))
+  })
+  let first = receive_close(closing)
+  let second = receive_close(closing)
+
+  assert first.conn != second.conn
+  assert db_pool.checkout(started.data, 200, 30_000)
+    == Error(db_pool.ConnectionUnavailable)
+  assert db_pool.shutdown(started.data, 200)
+    == Error(db_pool.ConnectionUnavailable)
+  assert process.receive(finished, 1000) == Ok(Ok(Nil))
+  assert receive_event(events) == db_pool.DrainTimedOut(2)
+  assert receive_exit(monitor) == process.Normal
+  assert process.receive(closed, 0) == Error(Nil)
+
+  process.send(first.release, Nil)
+  process.send(second.release, Nil)
+
+  let assert Ok(first_closed) = process.receive(closed, 1000)
+  let assert Ok(second_closed) = process.receive(closed, 1000)
+  assert first_closed != second_closed
+  assert process.receive(events, 0) == Error(Nil)
+}
+
+fn immediate_shutdown_abandons_close(timeout: Int) {
+  let closing = process.new_subject()
+  let closed = process.new_subject()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.on_open(fn() { Ok(reference.new()) })
+    |> db_pool.on_close(fn(conn) {
+      let result = gated_close(closing, conn)
+      process.send(closed, conn)
+      result
+    })
+  let #(pool, events) = collect_events(pool)
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+  let monitor = process.monitor(started.pid)
+
+  assert db_pool.shutdown(started.data, timeout) == Ok(Nil)
+  let close = receive_close(closing)
+  assert receive_event(events) == db_pool.DrainTimedOut(1)
+  assert receive_exit(monitor) == process.Normal
+
+  process.send(close.release, Nil)
+  assert process.receive(closed, 1000) == Ok(close.conn)
+  assert process.receive(events, 0) == Error(Nil)
+}
+
+pub fn zero_shutdown_timeout_abandons_close_test() {
+  immediate_shutdown_abandons_close(0)
+}
+
+pub fn negative_shutdown_timeout_is_clamped_test() {
+  immediate_shutdown_abandons_close(-6000)
+}
+
+pub fn zero_shutdown_timeout_without_workers_finishes_test() {
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.max_idle_connections(0)
+    |> db_pool.on_open(fn() { Ok(Nil) })
+  let #(pool, events) = collect_events(pool)
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+
+  assert db_pool.shutdown(started.data, 0) == Ok(Nil)
+  assert process.receive(events, 0) == Error(Nil)
+}
+
+pub fn open_finishing_after_drain_deadline_is_closed_test() {
+  let opening = process.new_subject()
+  let closed = process.new_subject()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.max_idle_connections(0)
+    |> db_pool.on_open(fn() { gated_open(opening) })
+    |> db_pool.on_close(fn(conn) {
+      process.send(closed, conn)
+      Ok(Nil)
+    })
+  let #(pool, events) = collect_events(pool)
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+  assert db_pool.checkout(started.data, 20, 30_000)
+    == Error(db_pool.ConnectionTimeout)
+  let open = receive_open(opening)
+  let opener_monitor = process.monitor(open.pid)
+  let pool_monitor = process.monitor(started.pid)
+
+  assert db_pool.shutdown(started.data, 100) == Ok(Nil)
+  assert receive_exit(pool_monitor) == process.Normal
+  assert process.is_alive(open.pid)
+  assert process.receive(events, 0) == Error(Nil)
+
+  process.send(open.release, Nil)
+
+  assert process.receive(closed, 1000) == Ok(open.conn)
+  assert receive_exit(opener_monitor) == process.Normal
+  assert process.receive(closed, 0) == Error(Nil)
+  assert process.receive(events, 0) == Error(Nil)
+}
+
+pub fn pool_exit_abandons_blocked_close_after_deadline_test() {
+  let closing = process.new_subject()
+  let closed = process.new_subject()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.on_open(fn() { Ok(reference.new()) })
+    |> db_pool.on_close(fn(conn) {
+      let release = process.new_subject()
+      process.send(closing, CloseStarted(conn:, release:))
+      let assert Ok(Nil) = process.receive(release, 10_000)
+      process.send(closed, conn)
+      Ok(Nil)
+    })
+  let #(pool, events) = collect_events(pool)
+  let assert Ok(started) =
+    db_pool.start(pool, process.new_name("db_pool_test"), 200)
+  let monitor = process.monitor(started.pid)
+
+  process.send_exit(started.pid)
+  let close = receive_close(closing)
+
+  assert receive_event(events) == db_pool.Exiting(process.Normal)
+  assert process.receive(events, 100) == Error(Nil)
+  assert process.is_alive(started.pid)
+  assert process.receive(events, 6000) == Ok(db_pool.DrainTimedOut(1))
+  assert receive_exit(monitor) == process.Normal
+
+  process.send(close.release, Nil)
+  assert process.receive(closed, 1000) == Ok(close.conn)
+  assert process.receive(events, 0) == Error(Nil)
+}
+
+pub fn supervised_timeout_preserves_initialisation_limit_test() {
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.on_open(fn() {
+      process.sleep(100)
+      Ok(Nil)
+    })
+  let name = process.new_name("db_pool_test")
+  let spec = db_pool.supervised(pool, name, 20)
+
+  assert spec.child_type == supervision.Worker(6000)
+  assert spec.restart == supervision.Transient
+  assert spec.start() == Error(actor.InitTimeout)
+  assert db_pool.supervised(pool, name, 7000).child_type
+    == supervision.Worker(7000)
+}
+
+pub fn supervisor_allows_close_beyond_initialisation_timeout_test() {
+  let closing = process.new_subject()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.on_open(fn() { Ok(reference.new()) })
+    |> db_pool.on_close(gated_close(closing, _))
+  let #(pool, events) = collect_events(pool)
+  let name = process.new_name("db_pool_test")
+  let assert Ok(supervisor) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(db_pool.supervised(pool, name, 50))
+    |> static_supervisor.start
+  let assert Ok(pool_pid) = process.named(name)
+  let pool_monitor = process.monitor(pool_pid)
+  let supervisor_monitor = process.monitor(supervisor.pid)
+  process.unlink(supervisor.pid)
+
+  process.send_abnormal_exit(supervisor.pid, atom.create("shutdown"))
+  let close = receive_close(closing)
+  let assert db_pool.Exiting(_) = receive_event(events)
+
+  assert process.receive(events, 100) == Error(Nil)
+  assert process.is_alive(pool_pid)
+  assert process.is_alive(supervisor.pid)
+  assert db_pool.checkout(process.named_subject(name), 200, 30_000)
+    == Error(db_pool.ConnectionUnavailable)
+
+  process.send(close.release, Nil)
+
+  let _ = receive_exit(pool_monitor)
+  let _ = receive_exit(supervisor_monitor)
+  assert !process.is_alive(pool_pid)
+  assert process.receive(events, 0) == Error(Nil)
+}
+
+pub fn supervisor_allows_pool_drain_deadline_test() {
+  let closing = process.new_subject()
+  let closed = process.new_subject()
+  let pool =
+    db_pool.new()
+    |> db_pool.size(1)
+    |> db_pool.on_open(fn() { Ok(reference.new()) })
+    |> db_pool.on_close(fn(conn) {
+      let release = process.new_subject()
+      process.send(closing, CloseStarted(conn:, release:))
+      let assert Ok(Nil) = process.receive(release, 10_000)
+      process.send(closed, conn)
+      Ok(Nil)
+    })
+  let #(pool, events) = collect_events(pool)
+  let name = process.new_name("db_pool_test")
+  let assert Ok(supervisor) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(db_pool.supervised(pool, name, 50))
+    |> static_supervisor.start
+  let assert Ok(pool_pid) = process.named(name)
+  let pool_monitor = process.monitor(pool_pid)
+  let supervisor_monitor = process.monitor(supervisor.pid)
+  process.unlink(supervisor.pid)
+
+  process.send_abnormal_exit(supervisor.pid, atom.create("shutdown"))
+  let close = receive_close(closing)
+  let assert db_pool.Exiting(_) = receive_event(events)
+
+  assert process.receive(events, 6000) == Ok(db_pool.DrainTimedOut(1))
+  assert receive_exit(pool_monitor) != process.Killed
+  let _ = receive_exit(supervisor_monitor)
+  assert process.receive(closed, 0) == Error(Nil)
+
+  process.send(close.release, Nil)
+
+  assert process.receive(closed, 1000) == Ok(close.conn)
+  assert process.receive(events, 0) == Error(Nil)
 }

@@ -19,6 +19,10 @@ const reconnect_max_ms = 30_000
 
 const close_min_interval_ms = 1000
 
+const exit_drain_timeout_ms = 5000
+
+const supervisor_shutdown_buffer_ms = 1000
+
 /// Errors that can occur when interacting with the pool.
 ///
 /// - `ConnectionError(err)` wraps an error returned by the `on_open` or
@@ -38,6 +42,7 @@ pub type Event(err) {
   OpenFailed(PoolError(err))
   CloseFailed(PoolError(err))
   CloseWorkerFailed(process.ExitReason)
+  DrainTimedOut(unconfirmed_closes: Int)
   Exiting(process.ExitReason)
   UnexpectedCheckin
 }
@@ -251,18 +256,16 @@ pub fn start(
 
 /// Creates a `supervision.ChildSpecification` so the pool can be
 /// added to an application's supervision tree.
-///
-/// The `timeout` parameter is used for both the actor initialisation
-/// timeout and the supervisor's shutdown timeout. The restart strategy
-/// is set to `Transient`, meaning the pool is restarted only if it terminates
-/// abnormally.
 pub fn supervised(
   pool: Pool(conn, err),
   name: process.Name(Message(conn, err)),
   timeout: Int,
 ) -> supervision.ChildSpecification(Subject(Message(conn, err))) {
   supervision.worker(fn() { start(pool, name, timeout) })
-  |> supervision.timeout(timeout)
+  |> supervision.timeout(int.max(
+    timeout,
+    exit_drain_timeout_ms + supervisor_shutdown_buffer_ms,
+  ))
   |> supervision.restart(supervision.Transient)
 }
 
@@ -296,7 +299,8 @@ pub opaque type Message(conn, err) {
   // Fired by the periodic close timer when `max_idle_time` is set; closes
   // connections that have been idle past the limit.
   CloseIdle
-  Shutdown(client: Subject(Result(Nil, PoolError(err))))
+  Shutdown(client: Subject(Result(Nil, PoolError(err))), timeout: Int)
+  DrainDeadline
 }
 
 // Extra time in ms added to the pool-side timeout when making a
@@ -415,7 +419,9 @@ pub fn shutdown(
   pool: Subject(Message(conn, err)),
   timeout: Int,
 ) -> Result(Nil, PoolError(err)) {
-  process.call(pool, timeout + client_timeout_buffer_ms, Shutdown)
+  let timeout = int.max(timeout, 0)
+
+  process.call(pool, timeout + client_timeout_buffer_ms, Shutdown(_, timeout))
 }
 
 // --- Actor initialisation ---
@@ -602,9 +608,12 @@ fn handle_running(
       state.pool.handle_event(Exiting(exit.reason))
       let mode = exit_reason_to_drain_mode(exit.reason)
 
-      begin_shutdown(state, mode)
+      begin_shutdown(state, mode, exit_drain_timeout_ms)
     }
-    Shutdown(client:) -> begin_shutdown(state, DrainShutdown(client))
+    Shutdown(client:, timeout:) -> {
+      begin_shutdown(state, DrainShutdown(client), timeout)
+    }
+    DrainDeadline -> actor.continue(state)
   }
 }
 
@@ -619,6 +628,7 @@ fn exit_reason_to_drain_mode(reason: process.ExitReason) -> DrainMode(err) {
 fn begin_shutdown(
   state: State(conn, err),
   mode: DrainMode(err),
+  timeout: Int,
 ) -> actor.Next(State(conn, err), Message(conn, err)) {
   let state =
     State(..state, draining: Some(mode))
@@ -626,7 +636,13 @@ fn begin_shutdown(
     |> close_each_active
     |> close_idle
 
-  finish_or_continue_draining(state, mode)
+  case dict.size(state.openers) > 0 || dict.size(state.closers) > 0 {
+    True -> {
+      let _ = process.send_after(state.self, timeout, DrainDeadline)
+      actor.continue(state)
+    }
+    False -> finish_drain(mode)
+  }
 }
 
 fn handle_draining(
@@ -668,9 +684,19 @@ fn handle_draining(
       actor.send(client, Error(ConnectionUnavailable))
       actor.continue(state)
     }
-    Shutdown(client:) -> {
+    Shutdown(client:, ..) -> {
       actor.send(client, Error(ConnectionUnavailable))
       actor.continue(state)
+    }
+    DrainDeadline -> {
+      let unconfirmed_closes = dict.size(state.closers)
+
+      case unconfirmed_closes > 0 {
+        True -> state.pool.handle_event(DrainTimedOut(unconfirmed_closes))
+        False -> Nil
+      }
+
+      finish_drain(mode)
     }
     // Checkin, Poll, Timeout, DeadlineExpired, RetryOpen, CloseIdle, PoolExit
     // do nothing while draining.
