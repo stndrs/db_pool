@@ -79,8 +79,12 @@ pub fn new() -> Pool(conn, err) {
   )
 }
 
-/// Sets the size of the pool. At startup the pool will create `size`
-/// number of connections.
+/// Sets the pool's capacity. Connections being opened or closed occupy
+/// capacity alongside idle and checked-out connections. A closing connection
+/// releases its slot when its worker reports or exits.
+///
+/// At startup the pool opens `size` connections unless `max_idle_connections`
+/// configures a smaller initial idle set.
 pub fn size(pool: Pool(conn, err), size: Int) -> Pool(conn, err) {
   // A pool must have at least one connection to be able to serve callers.
   Pool(..pool, size: int.max(size, 1))
@@ -92,8 +96,8 @@ pub fn size(pool: Pool(conn, err), size: Int) -> Pool(conn, err) {
 /// connections are eagerly opened.
 ///
 /// If more connections than `max_idle_connections` are needed, extra
-/// connections are opened, limited by `size`. Any idle connections beyond
-/// `max_idle_connections` are closed after sitting idle for `max_idle_time`.
+/// connections are opened, limited by `size`. Returning a connection closes
+/// it if the idle set is already at `max_idle_connections`.
 ///
 /// If this value is not set, the pool keeps `size` connections open.
 pub fn max_idle_connections(
@@ -103,9 +107,12 @@ pub fn max_idle_connections(
   Pool(..pool, max_idle_connections: Some(int.max(num, 0)))
 }
 
-/// Sets the maximum time in milliseconds a connection may sit idle before
-/// the pool closes it. Closed connections are not replaced unless pool demand
-/// requires more to be opened.
+/// Sets the idle time limit in milliseconds. The pool sweeps idle connections
+/// every `max(max_idle_time / 2, 1000)` milliseconds and starts closing those
+/// beyond the limit. Limits below two seconds use a one-second sweep.
+/// Scheduling and callback execution can delay close completion.
+///
+/// Closed connections are replaced only when pool demand requires them.
 ///
 /// Defaults to disabled, and has a lower limit of 1 millisecond. If passed
 /// 0 or negative, a value of 1 millisecond will be used.
@@ -113,8 +120,11 @@ pub fn max_idle_time(pool: Pool(conn, err), ms: Int) -> Pool(conn, err) {
   Pool(..pool, max_idle_time: Some(int.max(ms, 1)))
 }
 
-/// Sets the `Pool`'s `on_open` function. The provided function will be
-/// called at startup to create connections.
+/// Sets the function used to open connections. Initial connections are opened
+/// sequentially inside the pool process. Runtime opens run in temporary,
+/// unlinked worker processes that exit after their results are accepted.
+/// Callbacks must arrange resource ownership that survives the worker's exit.
+/// A successful result the pool never accepts is closed if the pool exits.
 pub fn on_open(
   pool: Pool(conn, err),
   handle_open: fn() -> Result(conn, err),
@@ -124,9 +134,14 @@ pub fn on_open(
   Pool(..pool, handle_open:)
 }
 
-/// Sets the `Pool`'s `on_close` function. The provided function will be
-/// called when a connection is discarded, its owner dies, its lease expires,
-/// or the pool shuts down or exits.
+/// Sets the `Pool`'s `on_close` function. The provided function is called when
+/// a connection is discarded or exceeds an idle limit, when its owner dies or
+/// its lease expires, or when the pool shuts down or exits.
+///
+/// Runtime closes run in monitored, unlinked workers. Each connection retains
+/// its capacity slot until its worker reports or exits; a callback error or
+/// worker crash does not confirm that the resource was closed. Startup failure
+/// cleanup and cleanup of an unaccepted late open run in their current process.
 pub fn on_close(
   pool: Pool(conn, err),
   handle_close: fn(conn) -> Result(Nil, err),
@@ -238,6 +253,9 @@ fn max_idle(pool: Pool(conn, err)) -> Int {
 ///
 /// The `timeout` parameter is the maximum time in milliseconds allowed
 /// for the actor to initialise (open all connections).
+/// Initial open failure returns
+/// `InitFailed("(db_pool) Failed to open pool connections")` and reports the
+/// original typed error through `OpenFailed`.
 ///
 /// The pool actor traps exits so it can perform cleanup when its
 /// parent or linked processes terminate.
@@ -256,6 +274,10 @@ pub fn start(
 
 /// Creates a `supervision.ChildSpecification` so the pool can be
 /// added to an application's supervision tree.
+///
+/// `timeout` limits initialization. The supervisor's shutdown allowance is
+/// `max(timeout, 6000)` milliseconds, giving the pool its five-second exit
+/// drain plus one second of grace. The restart strategy is `Transient`.
 pub fn supervised(
   pool: Pool(conn, err),
   name: process.Name(Message(conn, err)),
@@ -321,8 +343,9 @@ const client_timeout_buffer_ms = 5000
 ///
 /// The `deadline` parameter sets the maximum time in milliseconds that
 /// the connection may be held. If the caller has not checked in by then,
-/// the pool forcibly closes the connection, replaces it, and the caller
-/// is left holding a now-closed connection.
+/// the pool removes the lease and starts closing the connection. The caller
+/// must stop using it. Closing is asynchronous; a replacement is opened only
+/// when demand and available capacity permit.
 ///
 /// Re-entrant: calling `checkout` again from the same process returns
 /// the already checked-out connection. The original deadline is
@@ -405,16 +428,24 @@ pub fn with_connection(
   })
 }
 
-/// Shuts down the pool gracefully within `timeout` milliseconds.
+/// Starts shutdown and waits for workers for up to `timeout` milliseconds.
 ///
 /// All waiting callers in the queue are drained and sent a
 /// `ConnectionUnavailable` error. Active (checked-out) connections
-/// are closed, their deadline timers cancelled, and their monitors
-/// removed. Idle connections are then closed via the configured
-/// `on_close` callback.
+/// have their deadline timers and monitors removed. Active and idle
+/// connections are closed by unlinked workers. The pool waits for outstanding
+/// opens and closes, closing successful opens that arrive during draining.
+/// New checkout and shutdown requests are rejected while draining.
+///
+/// If workers remain at the deadline, the pool stops waiting. `DrainTimedOut`
+/// reports the number of closes still unconfirmed; outstanding opens alone do
+/// not emit it. `Ok(Nil)` means shutdown finished, not that every connection
+/// closed successfully. Existing workers may continue after the pool exits.
+/// Negative timeouts are treated as zero.
 ///
 /// Panics if the pool actor is unreachable or does not respond
-/// within the timeout.
+/// within the timeout plus a 5000ms response buffer. Exit-triggered cleanup
+/// uses a five-second drain timeout.
 pub fn shutdown(
   pool: Subject(Message(conn, err)),
   timeout: Int,

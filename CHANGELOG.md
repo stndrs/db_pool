@@ -1,5 +1,50 @@
 # Changelog
 
+## 4.0.0
+
+### Breaking changes
+
+- Removed `on_idle` and `on_active`. Connection lifecycle work previously done
+  in these callbacks must be handled by callers.
+- Removed `error_to_string` and built-in logging. The `logging` dependency is no
+  longer required.
+- Initial connection failures now return
+  `InitFailed("(db_pool) Failed to open pool connections")`. The original typed
+  error is reported separately through `OpenFailed`.
+- Runtime `on_close` callbacks run in separate worker processes. Connections
+  being closed retain their capacity slots until their workers report or exit,
+  so replacements wait for close completion.
+
+### New features
+
+- Added `on_event` with `OpenFailed(PoolError(err))`,
+  `CloseFailed(PoolError(err))`, `CloseWorkerFailed(process.ExitReason)`,
+  `DrainTimedOut(unconfirmed_closes: Int)`, `Exiting(process.ExitReason)`, and
+  `UnexpectedCheckin`. The handler runs synchronously where invoked and should
+  return promptly; the default handler does nothing.
+- Shutdown drains outstanding opens and closes within the supplied timeout.
+  Negative timeouts are treated as zero. `Ok(Nil)` means shutdown finished,
+  even if close workers are still running; `DrainTimedOut` reports the number
+  of closes still unconfirmed. Outstanding opens alone do not emit this event.
+- Exit-triggered draining is limited to five seconds. Supervisor shutdown
+  allows at least six seconds, including one second of grace beyond the drain
+  deadline, while preserving the configured initialization timeout.
+
+### Fixes and internal changes
+
+- Openers monitor the pool and wait for acknowledgement. Successful opens that
+  the pool never accepts are closed if the pool exits. Internal messages target
+  the original pool process so late workers cannot send results to a restarted
+  pool with the same name.
+- Closer crashes release their tracked slots and cannot wedge shutdown. A
+  callback error or worker crash does not confirm that the resource was closed.
+- Close completion is accounted for once. Successful opens received during
+  draining or from unexpected openers retain close tracking and balanced
+  capacity accounting.
+- Each lease uses a dedicated reference to distinguish its deadline messages
+  from those of later checkouts. Reentrant checkouts retain the original lease
+  identity and deadline.
+
 ## 3.1.0
 
 ### Bug fixes
